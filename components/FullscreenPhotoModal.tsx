@@ -9,7 +9,8 @@ import {
   Maximize2, 
   Sliders, 
   Sparkles,
-  Grid
+  Grid,
+  Download
 } from 'lucide-react';
 
 interface FullscreenPhotoModalProps {
@@ -18,6 +19,8 @@ interface FullscreenPhotoModalProps {
   imageUrl: string | null;
   upcCode?: string | null;
   title?: string | null;
+  /** Nombre del archivo al descargar (por defecto: UPC.jpg). */
+  downloadName?: string;
   onApprove?: () => void;
   onRetake?: () => void;
   showApprovalControls?: boolean;
@@ -29,6 +32,7 @@ export const FullscreenPhotoModal: React.FC<FullscreenPhotoModalProps> = ({
   imageUrl,
   upcCode,
   title,
+  downloadName,
   onApprove,
   onRetake,
   showApprovalControls = false,
@@ -39,6 +43,25 @@ export const FullscreenPhotoModal: React.FC<FullscreenPhotoModalProps> = ({
   const [panPosition, setPanPosition] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const dragStartRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  /** Descarga la foto abierta; con fetch + blob también funciona con URLs de otro dominio. */
+  const handleDownload = async () => {
+    if (!imageUrl) return;
+    const fileName = downloadName || `${upcCode || 'foto'}.jpg`;
+    try {
+      const blob = await (await fetch(imageUrl)).blob();
+      const objectUrl = window.URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => window.URL.revokeObjectURL(objectUrl), 3000);
+    } catch {
+      window.open(imageUrl, '_blank');
+    }
+  };
 
   // Reset controls when modal opens
   useEffect(() => {
@@ -345,13 +368,23 @@ export const FullscreenPhotoModal: React.FC<FullscreenPhotoModalProps> = ({
               )}
             </>
           ) : (
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-5 py-2.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold transition-all cursor-pointer"
-            >
-              Cerrar Visor
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={handleDownload}
+                className="px-5 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer flex items-center gap-2"
+              >
+                <Download size={14} />
+                Descargar
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-5 py-2.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold transition-all cursor-pointer"
+              >
+                Cerrar Visor
+              </button>
+            </>
           )}
         </div>
       </footer>

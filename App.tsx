@@ -315,15 +315,17 @@ const App: React.FC = () => {
     upc?: string | null;
     title?: string | null;
     showApproval?: boolean;
+    fileName?: string;
   } | null>(null);
 
   const openFullscreenPhoto = (
     url: string,
     upc?: string | null,
     title?: string | null,
-    showApproval = false
+    showApproval = false,
+    fileName?: string
   ) => {
-    setFullscreenPhotoData({ url, upc, title, showApproval });
+    setFullscreenPhotoData({ url, upc, title, showApproval, fileName });
     setIsFullscreenOpen(true);
   };
 
@@ -2863,6 +2865,7 @@ const App: React.FC = () => {
           imageUrl={fullscreenPhotoData?.url || null}
           upcCode={fullscreenPhotoData?.upc || null}
           title={fullscreenPhotoData?.title || null}
+          downloadName={fullscreenPhotoData?.fileName}
           showApprovalControls={false}
         />
       </div>
@@ -3457,6 +3460,16 @@ const App: React.FC = () => {
                           <div className="w-full h-full flex items-center justify-center text-[10px] text-slate-400 font-bold">+2</div>
                         )}
                       </div>
+
+                      {state.measurementImage && (
+                        <div 
+                          onClick={() => openFullscreenPhoto(state.measurementImage!, state.upcCode, `${state.productTitle || ''} (Foto con medidas)`, false, `${state.upcCode ?? 'foto'}_${orderedPhotos.length}.jpg`)}
+                          className="w-12 h-12 rounded-xl border-2 border-slate-200 p-1 bg-white cursor-pointer transition-all opacity-70 hover:opacity-100"
+                          title="Ver foto con medidas"
+                        >
+                          <img src={state.measurementImage} alt="Foto con medidas" className="w-full h-full object-contain" />
+                        </div>
+                      )}
                     </div>
 
                     <div className="text-right">
@@ -3477,9 +3490,10 @@ const App: React.FC = () => {
                     <MeasurementPanel
                       key={state.upcCode ?? 'sin-upc'}
                       photo={state.measurementImage}
+                      fileName={`${state.upcCode ?? 'foto'}_${orderedPhotos.length}.jpg`}
                       isBusy={state.isProcessing}
                       onGenerate={handleGenerateMeasurementPhoto}
-                      onView={() => state.measurementImage && openFullscreenPhoto(state.measurementImage, state.upcCode, `${state.productTitle || ''} (Foto con medidas)`, false)}
+                      onView={() => state.measurementImage && openFullscreenPhoto(state.measurementImage, state.upcCode, `${state.productTitle || ''} (Foto con medidas)`, false, `${state.upcCode ?? 'foto'}_${orderedPhotos.length}.jpg`)}
                       onRemove={() => setState(prev => ({ ...prev, measurementImage: null }))}
                     />
                   )}
@@ -3601,7 +3615,7 @@ const App: React.FC = () => {
                   {orderedPhotos.map((photoSrc, index) => (
                     <div key={index} className="flex flex-col items-center">
                       <div 
-                        onClick={() => openFullscreenPhoto(photoSrc, state.upcCode, `${state.productTitle || ''} (Foto ${index + 1})`, false)}
+                        onClick={() => openFullscreenPhoto(photoSrc, state.upcCode, `${state.productTitle || ''} (Foto ${index + 1})`, false, `${state.upcCode ?? 'foto'}_${index + 1}.jpg`)}
                         className="relative w-full aspect-square rounded-[1.8rem] overflow-hidden border-2 border-slate-700 shadow-xl p-2 bg-white cursor-pointer group"
                         title={`Toca para ampliar Foto ${index + 1} (_${index + 1}.jpg)`}
                       >
@@ -3714,6 +3728,7 @@ const App: React.FC = () => {
         imageUrl={fullscreenPhotoData?.url || null}
         upcCode={fullscreenPhotoData?.upc || state.upcCode}
         title={fullscreenPhotoData?.title || state.productTitle}
+        downloadName={fullscreenPhotoData?.fileName}
         showApprovalControls={fullscreenPhotoData?.showApproval || false}
         onApprove={() => {
           setIsFullscreenOpen(false);

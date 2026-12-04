@@ -198,3 +198,7 @@ Continuación del trabajo iniciado con Antigravity/Gemini.
 * Producción: Vercel `stevens-studio-ai` se despliega solo al hacer push a `main` en `cotoss3/stevens-studio-ai`.
 * `server.ts` y `api/index.ts` siguen duplicando la lógica de los endpoints; conviene unificarlos en un módulo compartido.
 
+### Ajuste: ver y descargar la foto con medidas (04/12/2026)
+* El panel de medidas ahora muestra la foto en grande (clic para ampliar) con botones **Ver**, **Descargar** y **Quitar**, e indica el nombre con el que se guardará (`UPC_2.jpg` o `UPC_3.jpg`).
+* El visor a pantalla completa (`FullscreenPhotoModal`) tiene botón **Descargar** para cualquier foto (usa fetch + blob, funciona también con URLs de Supabase).
+* La foto con medidas aparece como miniatura junto a las otras fotos del paso de fotos y en la confirmación final.
