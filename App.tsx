@@ -38,10 +38,13 @@ import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recha
 import { AppStep, AppState, User } from './types';
 import Camera from './components/Camera';
 import AudioRecorder from './components/AudioRecorder';
+import MeasurementPanel from './components/MeasurementPanel';
 import FullscreenPhotoModal from './components/FullscreenPhotoModal';
 import { geminiService } from './services/geminiService';
 import { supabase } from './services/supabase';
 import { processAndResizeProductImage } from './services/imageProcessor';
+import { drawMeasurementPhoto } from './services/measurementOverlay';
+import { getOrderedPhotos, getProductPhotoUrls } from './services/photoSlots';
 import { createZip, uniqueName } from './services/zipUtils';
 import type { ZipEntry } from './services/zipUtils';
 
@@ -121,6 +124,7 @@ const App: React.FC = () => {
       upcImage: null,
       productImage: null,
       productImage2: null,
+      measurementImage: null,
       audioBase64: null,
       transcription: null,
       productTitle: null,
@@ -487,6 +491,9 @@ const App: React.FC = () => {
   const [lastProductRawImage, setLastProductRawImage] = useState<string | null>(null);
   const [lastProductRawImage2, setLastProductRawImage2] = useState<string | null>(null);
 
+  // Fotos en el orden en que se guardan; la foto con medidas siempre va al final (_3, o _2 si no hay Foto 2)
+  const orderedPhotos = getOrderedPhotos(state);
+
   const handleCaptureProduct = async (image: string) => {
     const slot = capturingPhotoSlot;
     if (slot === 1) {
@@ -509,6 +516,7 @@ const App: React.FC = () => {
       setState(prev => ({
         ...prev,
         productImage: slot === 1 ? finalResizedImage : prev.productImage,
+        measurementImage: slot === 1 ? null : prev.measurementImage,
         productImage2: slot === 2 ? finalResizedImage : prev.productImage2,
         step: AppStep.PRODUCT_PHOTO,
         isProcessing: false
@@ -533,6 +541,17 @@ const App: React.FC = () => {
     }
   };
 
+  /** Crea la foto con medidas (copia de la Foto 1 con flechas de ancho y alto). */
+  const handleGenerateMeasurementPhoto = async (widthCm: number, heightCm: number) => {
+    if (!state.productImage) return;
+    try {
+      const measurementImage = await drawMeasurementPhoto(state.productImage, widthCm, heightCm);
+      setState(prev => ({ ...prev, measurementImage, error: null }));
+    } catch (err: any) {
+      setState(prev => ({ ...prev, error: err?.message || 'No se pudo crear la foto con medidas.' }));
+    }
+  };
+
   const handleUseDirectPhoto = async () => {
     const slot = capturingPhotoSlot;
     const rawToUse = slot === 1 ? lastProductRawImage : lastProductRawImage2;
@@ -545,6 +564,7 @@ const App: React.FC = () => {
       setState(prev => ({
         ...prev,
         productImage: slot === 1 ? finalResizedImage : prev.productImage,
+        measurementImage: slot === 1 ? null : prev.measurementImage,
         productImage2: slot === 2 ? finalResizedImage : prev.productImage2,
         step: AppStep.PRODUCT_PHOTO,
         isProcessing: false
@@ -553,6 +573,7 @@ const App: React.FC = () => {
       setState(prev => ({
         ...prev,
         productImage: slot === 1 ? rawToUse : prev.productImage,
+        measurementImage: slot === 1 ? null : prev.measurementImage,
         productImage2: slot === 2 ? rawToUse : prev.productImage2,
         step: AppStep.PRODUCT_PHOTO,
         isProcessing: false
@@ -584,6 +605,7 @@ const App: React.FC = () => {
       upcImage: null,
       productImage: null,
       productImage2: null,
+      measurementImage: null,
       audioBase64: null,
       transcription: null,
       productTitle: null,
@@ -638,30 +660,34 @@ const App: React.FC = () => {
         .from(DEFAULT_BUCKET_NAME)
         .getPublicUrl(filePath1);
 
-      // Foto 2: opcional, convención UPC_2.jpg
-      let publicUrl2: string | null = null;
-      let filePath2: string | null = null;
-      if (state.productImage2) {
-        setProcessingMessage('GUARDANDO SEGUNDA FOTO DEL PRODUCTO (_2.jpg)...');
-        const file2 = base64ToFile(state.productImage2, `${state.upcCode}_2.jpg`);
-        filePath2 = `${state.upcCode}_2_${ts}.jpg`;
+      // Fotos adicionales (_2 y _3): la foto con medidas siempre va al final
+      const [, ...extraPhotos] = orderedPhotos;
+      const extraUploads: Array<{ publicUrl: string; filePath: string } | null> = [];
+      for (let i = 0; i < extraPhotos.length; i++) {
+        const photoNumber = i + 2;
+        setProcessingMessage(`GUARDANDO FOTO ${photoNumber} DEL PRODUCTO (_${photoNumber}.jpg)...`);
+        const extraFile = base64ToFile(extraPhotos[i], `${state.upcCode}_${photoNumber}.jpg`);
+        const extraPath = `${state.upcCode}_${photoNumber}_${ts}.jpg`;
 
-        const { error: uploadErr2 } = await supabase.storage
+        const { error: extraUploadErr } = await supabase.storage
           .from(DEFAULT_BUCKET_NAME)
-          .upload(filePath2, file2, {
+          .upload(extraPath, extraFile, {
             cacheControl: '3600',
             upsert: true
           });
 
-        if (uploadErr2) {
-          console.warn("[saveToSupabase] Error al subir foto 2:", uploadErr2);
-        } else {
-          const { data: { publicUrl: pUrl2 } } = supabase.storage
-            .from(DEFAULT_BUCKET_NAME)
-            .getPublicUrl(filePath2);
-          publicUrl2 = pUrl2;
+        if (extraUploadErr) {
+          console.warn(`[saveToSupabase] Error al subir foto ${photoNumber}:`, extraUploadErr);
+          extraUploads.push(null);
+          continue;
         }
+
+        const { data: { publicUrl: extraUrl } } = supabase.storage
+          .from(DEFAULT_BUCKET_NAME)
+          .getPublicUrl(extraPath);
+        extraUploads.push({ publicUrl: extraUrl, filePath: extraPath });
       }
+      const [photo2, photo3] = extraUploads;
 
       setProcessingMessage('REGISTRANDO PRODUCTO Y FICHA EN EL SISTEMA...');
 
@@ -674,8 +700,10 @@ const App: React.FC = () => {
         upc: state.upcCode,
         image_url: publicUrl1,
         file_path: filePath1,
-        image_url_2: publicUrl2,
-        file_path_2: filePath2,
+        image_url_2: photo2?.publicUrl ?? null,
+        file_path_2: photo2?.filePath ?? null,
+        image_url_3: photo3?.publicUrl ?? null,
+        file_path_3: photo3?.filePath ?? null,
         user_id: state.user?.id || null,
         user_name: state.user?.name || 'Usuario',
         title: safeTitle,
@@ -687,11 +715,21 @@ const App: React.FC = () => {
         .from('products')
         .insert(productPayload);
 
+      // Si falta migracion_tercera_foto.sql se guarda igual, solo sin la foto 3
+      if (dbErr && /image_url_3|file_path_3/i.test(dbErr.message || '')) {
+        console.warn("[saveToSupabase] Faltan las columnas de la foto 3 (migracion_tercera_foto.sql). Guardando sin ella.");
+        delete productPayload.image_url_3;
+        delete productPayload.file_path_3;
+        ({ error: dbErr } = await supabase.from('products').insert(productPayload));
+      }
+
       // Fallback si las columnas opcionales (_2 o audio/detalles) aún no existen en la tabla
       if (dbErr && (dbErr.code === '42703' || /image_url_2|file_path_2|title|description|transcription/i.test(dbErr.message || ''))) {
         console.warn("[saveToSupabase] Alguna columna extendida no existe aún en la BDD. Reintentando con campos compatibles.");
         delete productPayload.image_url_2;
         delete productPayload.file_path_2;
+        delete productPayload.image_url_3;
+        delete productPayload.file_path_3;
 
         let { error: retryErr } = await supabase
           .from('products')
@@ -743,23 +781,17 @@ const App: React.FC = () => {
   };
 
   const handleDownload = async () => {
-    if (!state.productImage || !state.upcCode) return;
+    if (orderedPhotos.length === 0 || !state.upcCode) return;
+    const upcClean = state.upcCode;
     try {
-      const upcClean = state.upcCode;
-
-      // Si tiene Foto 2, empaquetamos ambas en un archivo ZIP para evitar que el navegador o móvil bloquee la segunda descarga
-      if (state.productImage2) {
-        setProcessingMessage('PREPARANDO DESCARGA DE AMBAS FOTOS (_1.jpg y _2.jpg)...');
-        const res1 = await fetch(state.productImage);
-        const buf1 = await res1.arrayBuffer();
-
-        const res2 = await fetch(state.productImage2);
-        const buf2 = await res2.arrayBuffer();
-
-        const entries: ZipEntry[] = [
-          { name: `${upcClean}_1.jpg`, data: new Uint8Array(buf1), date: new Date() },
-          { name: `${upcClean}_2.jpg`, data: new Uint8Array(buf2), date: new Date() }
-        ];
+      // Con más de una foto se empaquetan en un ZIP para que el navegador o el móvil no bloqueen descargas múltiples
+      if (orderedPhotos.length > 1) {
+        setProcessingMessage(`PREPARANDO DESCARGA DE ${orderedPhotos.length} FOTOS...`);
+        const entries: ZipEntry[] = [];
+        for (let i = 0; i < orderedPhotos.length; i++) {
+          const buf = await (await fetch(orderedPhotos[i])).arrayBuffer();
+          entries.push({ name: `${upcClean}_${i + 1}.jpg`, data: new Uint8Array(buf), date: new Date() });
+        }
 
         const zipBlob = createZip(entries);
         const zipUrl = window.URL.createObjectURL(zipBlob);
@@ -774,7 +806,7 @@ const App: React.FC = () => {
       }
 
       // Si solo tiene Foto 1, descargamos directamente el archivo JPG
-      const res1 = await fetch(state.productImage);
+      const res1 = await fetch(orderedPhotos[0]);
       const blob1 = await res1.blob();
       const url1 = window.URL.createObjectURL(blob1);
       const link1 = document.createElement('a');
@@ -786,18 +818,14 @@ const App: React.FC = () => {
       setTimeout(() => window.URL.revokeObjectURL(url1), 3000);
     } catch (e) {
       console.warn("Fallback de descarga directa:", e);
-      const link1 = document.createElement('a');
-      link1.href = state.productImage;
-      link1.download = `${state.upcCode}_1.jpg`;
-      link1.click();
-      if (state.productImage2) {
+      orderedPhotos.forEach((photoSrc, index) => {
         setTimeout(() => {
-          const link2 = document.createElement('a');
-          link2.href = state.productImage2!;
-          link2.download = `${state.upcCode}_2.jpg`;
-          link2.click();
-        }, 600);
-      }
+          const fallbackLink = document.createElement('a');
+          fallbackLink.href = photoSrc;
+          fallbackLink.download = `${upcClean}_${index + 1}.jpg`;
+          fallbackLink.click();
+        }, index * 600);
+      });
     }
   };
 
@@ -1136,7 +1164,7 @@ const App: React.FC = () => {
   // Vista previa de foto (modal, sin salir del catálogo)
   const [previewList, setPreviewList] = useState<any[]>([]);
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
-  const [previewPhotoSlot, setPreviewPhotoSlot] = useState<1 | 2>(1);
+  const [previewPhotoSlot, setPreviewPhotoSlot] = useState<1 | 2 | 3>(1);
   const previewPhoto = previewIndex !== null ? previewList[previewIndex] : null;
 
   const openPreview = (photos: any[], photo: any) => {
@@ -1161,22 +1189,18 @@ const App: React.FC = () => {
   const downloadSinglePhoto = async (photo: any) => {
     try {
       const upcClean = photo.upc || 'foto';
+      const slots: Array<string | null | undefined> = [photo.imageUrl, photo.imageUrl2, photo.imageUrl3];
 
-      if (photo.imageUrl2) {
-        // Empaquetar ambas fotos en un .zip para que los navegadores móviles y de escritorio descarguen ambas sin bloqueos
-        const res1 = await fetch(photo.imageUrl);
-        const buf1 = await res1.arrayBuffer();
-
-        const res2 = await fetch(photo.imageUrl2);
-        const buf2 = await res2.arrayBuffer();
-
-        const ext1 = (photo.imageUrl || '').toLowerCase().includes('.png') ? 'png' : 'jpg';
-        const ext2 = (photo.imageUrl2 || '').toLowerCase().includes('.png') ? 'png' : 'jpg';
-
-        const entries: ZipEntry[] = [
-          { name: `${upcClean}_1.${ext1}`, data: new Uint8Array(buf1), date: new Date() },
-          { name: `${upcClean}_2.${ext2}`, data: new Uint8Array(buf2), date: new Date() }
-        ];
+      if (slots.filter(Boolean).length > 1) {
+        // Empaquetar las fotos en un .zip para que los navegadores móviles y de escritorio las descarguen sin bloqueos
+        const entries: ZipEntry[] = [];
+        for (let i = 0; i < slots.length; i++) {
+          const slotUrl = slots[i];
+          if (!slotUrl) continue;
+          const buf = await (await fetch(slotUrl)).arrayBuffer();
+          const ext = slotUrl.toLowerCase().includes('.png') ? 'png' : 'jpg';
+          entries.push({ name: `${upcClean}_${i + 1}.${ext}`, data: new Uint8Array(buf), date: new Date() });
+        }
 
         const zipBlob = createZip(entries);
         const zipUrl = window.URL.createObjectURL(zipBlob);
@@ -1241,6 +1265,7 @@ const App: React.FC = () => {
         description: string;
         fileName: string;
         fileName2?: string;
+        fileName3?: string;
         userName: string;
         createdAt: string;
       }> = [];
@@ -1264,23 +1289,27 @@ const App: React.FC = () => {
             date: photoDate,
           });
 
-          // 1b. Imagen secundaria opcional (_2.jpg)
-          let fileName2: string | undefined = undefined;
-          if (photo.imageUrl2) {
+          // 1b. Fotos adicionales opcionales (_2.jpg y _3.jpg), con el número de su columna
+          const extraFileNames: Record<number, string> = {};
+          const extraUrls = [photo.imageUrl2, photo.imageUrl3];
+          for (let slotIndex = 0; slotIndex < extraUrls.length; slotIndex++) {
+            const extraUrl = extraUrls[slotIndex];
+            if (!extraUrl) continue;
+            const photoNumber = slotIndex + 2;
             try {
-              const res2 = await fetch(photo.imageUrl2);
-              if (res2.ok) {
-                const buffer2 = await res2.arrayBuffer();
-                const ext2 = (photo.imageUrl2 || '').toLowerCase().includes('.png') ? 'png' : 'jpg';
-                fileName2 = uniqueName(`${upcClean}_2.${ext2}`, used);
-                entries.push({
-                  name: fileName2,
-                  data: new Uint8Array(buffer2),
-                  date: photoDate,
-                });
-              }
-            } catch (err2) {
-              console.warn(`[zip] Error al descargar foto secundaria de ${upcClean}:`, err2);
+              const resExtra = await fetch(extraUrl);
+              if (!resExtra.ok) continue;
+              const bufferExtra = await resExtra.arrayBuffer();
+              const extExtra = extraUrl.toLowerCase().includes('.png') ? 'png' : 'jpg';
+              const extraName = uniqueName(`${upcClean}_${photoNumber}.${extExtra}`, used);
+              entries.push({
+                name: extraName,
+                data: new Uint8Array(bufferExtra),
+                date: photoDate,
+              });
+              extraFileNames[photoNumber] = extraName;
+            } catch (errExtra) {
+              console.warn(`[zip] Error al descargar foto ${photoNumber} de ${upcClean}:`, errExtra);
             }
           }
 
@@ -1290,7 +1319,8 @@ const App: React.FC = () => {
             title: photo.title || '',
             description: photo.description || '',
             fileName: fileName,
-            fileName2: fileName2,
+            fileName2: extraFileNames[2],
+            fileName3: extraFileNames[3],
             userName: photo.userName || 'Anónimo',
             createdAt: photo.createdAt ? new Date(photo.createdAt).toLocaleString() : ''
           });
@@ -1308,7 +1338,7 @@ const App: React.FC = () => {
         return `"${str}"`;
       };
 
-      const csvHeader = '\uFEFF"UPC","Título","Descripción","Archivo Foto 1","Archivo Foto 2","Usuario","Fecha"\r\n';
+      const csvHeader = '\uFEFF"UPC","Título","Descripción","Archivo Foto 1","Archivo Foto 2","Archivo Foto 3","Usuario","Fecha"\r\n';
       const csvRows = downloadedProducts.map(p =>
         [
           escapeCsv(p.upc),
@@ -1316,6 +1346,7 @@ const App: React.FC = () => {
           escapeCsv(p.description),
           escapeCsv(p.fileName),
           escapeCsv(p.fileName2 || ''),
+          escapeCsv(p.fileName3 || ''),
           escapeCsv(p.userName),
           escapeCsv(p.createdAt)
         ].join(',')
@@ -2127,22 +2158,22 @@ const App: React.FC = () => {
                                 }}
                               >
                                 <img src={photo.imageUrl} alt={photo.upc} className="w-full h-full object-contain" />
-                                {photo.imageUrl2 && (
+                                {getProductPhotoUrls(photo).length > 1 && (
                                   <div className="absolute bottom-2 right-2 z-10 bg-slate-900/90 text-amber-400 border border-amber-400/30 px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider flex items-center gap-1 shadow-md">
-                                    <span>2 fotos</span>
+                                    <span>{getProductPhotoUrls(photo).length} fotos</span>
                                   </div>
                                 )}
                                 <div className="absolute inset-0 bg-slate-950/25 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
                                   <span className="p-1.5 bg-slate-900/90 text-white rounded-lg shadow-md flex items-center gap-1 text-[10px] font-bold">
-                                    <Maximize2 size={12} /> {photo.imageUrl2 ? 'Ver 2 fotos' : 'Ampliar'}
+                                    <Maximize2 size={12} /> {getProductPhotoUrls(photo).length > 1 ? `Ver ${getProductPhotoUrls(photo).length} fotos` : 'Ampliar'}
                                   </span>
                                 </div>
                               </div>
                               <div className="p-4">
                                 <div className="flex items-center justify-between gap-1">
                                   <p className="text-sm font-mono font-black text-slate-800">{photo.upc}</p>
-                                  {photo.imageUrl2 && (
-                                    <span className="text-[8px] font-mono font-bold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">_1 y _2</span>
+                                  {getProductPhotoUrls(photo).length > 1 && (
+                                    <span className="text-[8px] font-mono font-bold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">{getProductPhotoUrls(photo).map((_, i) => `_${i + 1}`).join(' ')}</span>
                                   )}
                                 </div>
                                 {photo.title && (
@@ -2162,12 +2193,12 @@ const App: React.FC = () => {
                                   <button type="button"
                                     onClick={e => { e.stopPropagation(); openPreview(displayedPhotos, photo); }}
                                     className="flex-1 flex items-center justify-center gap-1 py-1.5 glass-card border border-slate-200 text-slate-700 hover:text-slate-950 hover:bg-slate-100 rounded-full text-[10px] font-bold transition-all">
-                                    <ExternalLink size={12} /> {photo.imageUrl2 ? 'Ver Fotos (2)' : 'Ver Foto'}
+                                    <ExternalLink size={12} /> {getProductPhotoUrls(photo).length > 1 ? `Ver Fotos (${getProductPhotoUrls(photo).length})` : 'Ver Foto'}
                                   </button>
                                   <button type="button"
                                     onClick={e => { e.stopPropagation(); downloadSinglePhoto(photo); }}
                                     className="p-1.5 glass-card border border-slate-200 text-slate-600 hover:text-slate-950 hover:bg-slate-100 rounded-full text-[10px] font-bold transition-all"
-                                    title={photo.imageUrl2 ? "Descargar ambas fotos (_1.jpg y _2.jpg)" : "Descargar foto (_1.jpg)"}>
+                                    title={getProductPhotoUrls(photo).length > 1 ? "Descargar todas las fotos (ZIP)" : "Descargar foto (_1.jpg)"}>
                                     <Download size={13} />
                                   </button>
                                 </div>
@@ -2734,44 +2765,33 @@ const App: React.FC = () => {
                 </button>
               </div>
 
-              {/* Selector de Foto 1 / Foto 2 si el producto tiene 2 fotos */}
-              {previewPhoto.imageUrl2 && (
+              {/* Selector de fotos si el producto tiene más de una */}
+              {getProductPhotoUrls(previewPhoto).length > 1 && (
                 <div className="flex items-center justify-center gap-3 px-4 sm:px-5 py-2.5 bg-slate-100/90 border-b border-slate-200 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setPreviewPhotoSlot(1)}
-                    className={`px-4 py-1.5 rounded-full text-xs font-bold transition-all flex items-center gap-2 cursor-pointer shadow-xs ${
-                      previewPhotoSlot === 1
-                        ? 'bg-slate-900 text-white ring-2 ring-amber-400/40'
-                        : 'bg-white text-slate-700 hover:bg-slate-200 border border-slate-300'
-                    }`}
-                  >
-                    <div className="w-4 h-4 rounded overflow-hidden bg-white border border-slate-300 shrink-0">
-                      <img src={previewPhoto.imageUrl} alt="1" className="w-full h-full object-contain" />
-                    </div>
-                    <span>Foto 1 (_1.jpg)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPreviewPhotoSlot(2)}
-                    className={`px-4 py-1.5 rounded-full text-xs font-bold transition-all flex items-center gap-2 cursor-pointer shadow-xs ${
-                      previewPhotoSlot === 2
-                        ? 'bg-slate-900 text-white ring-2 ring-amber-400/40'
-                        : 'bg-white text-slate-700 hover:bg-slate-200 border border-slate-300'
-                    }`}
-                  >
-                    <div className="w-4 h-4 rounded overflow-hidden bg-white border border-slate-300 shrink-0">
-                      <img src={previewPhoto.imageUrl2} alt="2" className="w-full h-full object-contain" />
-                    </div>
-                    <span>Foto 2 (_2.jpg)</span>
-                  </button>
+                  {getProductPhotoUrls(previewPhoto).map((photoUrl, index) => (
+                    <button
+                      key={photoUrl}
+                      type="button"
+                      onClick={() => setPreviewPhotoSlot((index + 1) as 1 | 2 | 3)}
+                      className={`px-4 py-1.5 rounded-full text-xs font-bold transition-all flex items-center gap-2 cursor-pointer shadow-xs ${
+                        previewPhotoSlot === index + 1
+                          ? 'bg-slate-900 text-white ring-2 ring-amber-400/40'
+                          : 'bg-white text-slate-700 hover:bg-slate-200 border border-slate-300'
+                      }`}
+                    >
+                      <div className="w-4 h-4 rounded overflow-hidden bg-white border border-slate-300 shrink-0">
+                        <img src={photoUrl} alt={String(index + 1)} className="w-full h-full object-contain" />
+                      </div>
+                      <span>Foto {index + 1} (_{index + 1}.jpg)</span>
+                    </button>
+                  ))}
                 </div>
               )}
 
               {/* Imagen */}
               <div className="relative flex-1 min-h-0 overflow-hidden bg-white flex items-center justify-center p-3 sm:p-4">
                 <img
-                  src={previewPhotoSlot === 2 && previewPhoto.imageUrl2 ? previewPhoto.imageUrl2 : previewPhoto.imageUrl}
+                  src={getProductPhotoUrls(previewPhoto)[previewPhotoSlot - 1] ?? previewPhoto.imageUrl}
                   alt={previewPhoto.upc}
                   className="max-w-full max-h-[48vh] sm:max-h-[58vh] object-contain"
                 />
@@ -2821,15 +2841,15 @@ const App: React.FC = () => {
                   onClick={() => downloadSinglePhoto(previewPhoto)}
                   className="flex items-center justify-center gap-1 px-4 py-2 bg-slate-900 text-white rounded-full text-[10px] font-bold uppercase tracking-wider hover:bg-slate-800 transition-all cursor-pointer"
                 >
-                  <Download size={12} /> Descargar {previewPhoto.imageUrl2 ? 'Ambas Fotos' : 'Foto'}
+                  <Download size={12} /> Descargar {getProductPhotoUrls(previewPhoto).length > 1 ? 'Todas las Fotos' : 'Foto'}
                 </button>
                 <a
-                  href={previewPhotoSlot === 2 && previewPhoto.imageUrl2 ? previewPhoto.imageUrl2 : previewPhoto.imageUrl}
+                  href={getProductPhotoUrls(previewPhoto)[previewPhotoSlot - 1] ?? previewPhoto.imageUrl}
                   target="_blank"
                   rel="noreferrer"
                   className="flex items-center justify-center gap-1 px-4 py-2 glass-card border border-slate-200 text-slate-600 hover:text-slate-900 rounded-full text-[10px] font-bold uppercase tracking-wider transition-all"
                 >
-                  <ExternalLink size={12} /> Abrir original ({previewPhotoSlot === 2 && previewPhoto.imageUrl2 ? '_2.jpg' : '_1.jpg'})
+                  <ExternalLink size={12} /> Abrir original (_{Math.min(previewPhotoSlot, getProductPhotoUrls(previewPhoto).length)}.jpg)
                 </a>
               </div>
             </div>
@@ -3441,10 +3461,10 @@ const App: React.FC = () => {
 
                     <div className="text-right">
                       <p className="text-[11px] font-bold text-slate-800">
-                        {state.productImage2 ? '2 de 2 fotos listas' : '1 foto lista (2da opcional)'}
+                        {orderedPhotos.length > 1 ? `${orderedPhotos.length} fotos listas` : '1 foto lista (2da opcional)'}
                       </p>
                       <p className="text-[9px] font-mono text-slate-500">
-                        {state.productImage2 ? `${state.upcCode}_1.jpg y _2.jpg` : `${state.upcCode}_1.jpg`}
+                        {orderedPhotos.length > 1 ? `${state.upcCode}_1.jpg a _${orderedPhotos.length}.jpg` : `${state.upcCode}_1.jpg`}
                       </p>
                     </div>
                   </div>
@@ -3452,6 +3472,18 @@ const App: React.FC = () => {
 
                 {/* ACCIONES DEL OPERADOR */}
                 <div className="w-full max-w-md mt-4 sm:mt-5 flex flex-col gap-2.5">
+                  {/* Foto con medidas: siempre queda al final (_3 si hay Foto 2, _2 si no) */}
+                  {state.productImage && (
+                    <MeasurementPanel
+                      key={state.upcCode ?? 'sin-upc'}
+                      photo={state.measurementImage}
+                      isBusy={state.isProcessing}
+                      onGenerate={handleGenerateMeasurementPhoto}
+                      onView={() => state.measurementImage && openFullscreenPhoto(state.measurementImage, state.upcCode, `${state.productTitle || ''} (Foto con medidas)`, false)}
+                      onRemove={() => setState(prev => ({ ...prev, measurementImage: null }))}
+                    />
+                  )}
+
                   {/* Si está en Foto 1 y aún no toma Foto 2, destacamos la opción de Foto 2 primero */}
                   {capturingPhotoSlot === 1 && !state.productImage2 && (
                     <button
@@ -3485,7 +3517,7 @@ const App: React.FC = () => {
                       type="button"
                       onClick={() => {
                         if (capturingPhotoSlot === 1) {
-                          setState(prev => ({ ...prev, productImage: null }));
+                          setState(prev => ({ ...prev, productImage: null, measurementImage: null }));
                         } else {
                           setState(prev => ({ ...prev, productImage2: null }));
                         }
@@ -3504,7 +3536,7 @@ const App: React.FC = () => {
                       className="w-full sm:flex-1 py-3.5 sm:py-3.5 px-4 bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs uppercase tracking-wider rounded-xl sm:rounded-2xl transition-all shadow-lg shadow-amber-500/25 flex items-center justify-center gap-2 cursor-pointer active:scale-95 disabled:opacity-50"
                     >
                       <CheckCircle2 size={16} />
-                      {state.productImage2 ? 'Continuar con 2 Fotos' : 'Continuar con 1 Foto'}
+                      {orderedPhotos.length > 1 ? `Continuar con ${orderedPhotos.length} Fotos` : 'Continuar con 1 Foto'}
                     </button>
                   </div>
                 </div>
@@ -3526,7 +3558,7 @@ const App: React.FC = () => {
             
             <AudioRecorder
               productImage={state.productImage}
-              productImage2={state.productImage2}
+              extraPhotos={orderedPhotos.slice(1)}
               upcCode={state.upcCode}
               initialTitle={state.productTitle}
               initialDescription={state.productDescription}
@@ -3563,39 +3595,17 @@ const App: React.FC = () => {
             </div>
 
             <div className="w-full grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
-              {/* VISTA PREVIA IMÁGENES (Foto 1 obligatoria + Foto 2 opcional) */}
+              {/* VISTA PREVIA IMÁGENES (Foto 1 obligatoria; Foto 2 y foto con medidas opcionales, la de medidas siempre al final) */}
               <div className="flex flex-col items-center gap-4">
-                <div className={`w-full grid gap-4 ${state.productImage2 ? 'grid-cols-2' : 'grid-cols-1'}`}>
-                  {/* Foto 1 */}
-                  <div className="flex flex-col items-center">
-                    <div 
-                      onClick={() => openFullscreenPhoto(state.productImage!, state.upcCode, `${state.productTitle || ''} (Foto 1)`, false)}
-                      className="relative w-full aspect-square rounded-[1.8rem] overflow-hidden border-2 border-slate-700 shadow-xl p-2 bg-white cursor-pointer group"
-                      title="Toca para ampliar Foto 1 (_1.jpg)"
-                    >
-                      <img src={state.productImage} alt="Foto 1" className="w-full h-full object-contain" />
-                      <div className="absolute inset-0 bg-slate-950/35 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
-                        <span className="px-2.5 py-1 rounded-full bg-slate-900/90 text-white text-[11px] font-bold flex items-center gap-1 shadow-md">
-                          <Maximize2 size={12} /> Ampliar
-                        </span>
-                      </div>
-                    </div>
-                    <div className="mt-2 text-center">
-                      <span className="text-[10px] font-mono font-bold text-slate-300 bg-slate-900 px-3 py-1 rounded-full border border-slate-800">
-                        {state.upcCode}_1.jpg
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Foto 2 (si existe) */}
-                  {state.productImage2 && (
-                    <div className="flex flex-col items-center">
+                <div className={`w-full grid gap-4 ${orderedPhotos.length === 1 ? 'grid-cols-1' : orderedPhotos.length === 2 ? 'grid-cols-2' : 'grid-cols-3'}`}>
+                  {orderedPhotos.map((photoSrc, index) => (
+                    <div key={index} className="flex flex-col items-center">
                       <div 
-                        onClick={() => openFullscreenPhoto(state.productImage2!, state.upcCode, `${state.productTitle || ''} (Foto 2)`, false)}
+                        onClick={() => openFullscreenPhoto(photoSrc, state.upcCode, `${state.productTitle || ''} (Foto ${index + 1})`, false)}
                         className="relative w-full aspect-square rounded-[1.8rem] overflow-hidden border-2 border-slate-700 shadow-xl p-2 bg-white cursor-pointer group"
-                        title="Toca para ampliar Foto 2 (_2.jpg)"
+                        title={`Toca para ampliar Foto ${index + 1} (_${index + 1}.jpg)`}
                       >
-                        <img src={state.productImage2} alt="Foto 2" className="w-full h-full object-contain" />
+                        <img src={photoSrc} alt={`Foto ${index + 1}`} className="w-full h-full object-contain" />
                         <div className="absolute inset-0 bg-slate-950/35 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
                           <span className="px-2.5 py-1 rounded-full bg-slate-900/90 text-white text-[11px] font-bold flex items-center gap-1 shadow-md">
                             <Maximize2 size={12} /> Ampliar
@@ -3604,16 +3614,16 @@ const App: React.FC = () => {
                       </div>
                       <div className="mt-2 text-center">
                         <span className="text-[10px] font-mono font-bold text-slate-300 bg-slate-900 px-3 py-1 rounded-full border border-slate-800">
-                          {state.upcCode}_2.jpg
+                          {state.upcCode}_{index + 1}.jpg
                         </span>
                       </div>
                     </div>
-                  )}
+                  ))}
                 </div>
 
                 <div className="text-center">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-amber-400 bg-amber-500/10 px-3 py-1 rounded-full border border-amber-500/20">
-                    {state.productImage2 ? '✓ 2 Fotografías Listas (1000×1000 px)' : '✓ 1 Fotografía Lista (1000×1000 px)'}
+                    ✓ {orderedPhotos.length} {orderedPhotos.length === 1 ? 'Fotografía Lista' : 'Fotografías Listas'} (1000×1000 px)
                   </span>
                 </div>
               </div>
@@ -3684,7 +3694,7 @@ const App: React.FC = () => {
                   <div className="grid grid-cols-2 gap-2 sm:gap-4">
                     <button onClick={handleDownload} className="glass-panel border border-white/60 text-slate-900 hover:text-slate-900 font-bold py-3 sm:py-3.5 px-2 rounded-xl flex items-center justify-center gap-1.5 uppercase text-[9px] sm:text-[10px] tracking-wider hover:bg-slate-800/60 shadow-sm cursor-pointer">
                       <Download size={14} className="sm:w-4 sm:h-4 text-amber-500" /> 
-                      <span>{state.productImage2 ? 'Descargar Ambas' : 'Descargar Foto'}</span>
+                      <span>{orderedPhotos.length > 1 ? 'Descargar Todas' : 'Descargar Foto'}</span>
                     </button>
                     <button onClick={reset} className="glass-panel border border-white/60 text-slate-500 font-bold py-3 sm:py-3.5 px-2 rounded-xl flex items-center justify-center gap-1.5 uppercase text-[9px] sm:text-[10px] tracking-wider hover:bg-slate-800/60 shadow-sm cursor-pointer">
                       <span>Cancelar</span>

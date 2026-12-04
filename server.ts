@@ -360,6 +360,8 @@ async function startServer() {
         fileId: p.file_path, // Storage file path
         imageUrl2: p.image_url_2 || null,
         fileId2: p.file_path_2 || null,
+        imageUrl3: p.image_url_3 || null,
+        fileId3: p.file_path_3 || null,
         userName: p.user_name,
         createdAt: p.created_at,
         title: p.title || '',
@@ -480,7 +482,7 @@ async function startServer() {
       // quedar registrado en el inventario para impedir que se duplique.
       const { data: prod, error: readErr } = await supabase
         .from('products')
-        .select('upc')
+        .select('*')
         .eq('id', docId)
         .maybeSingle();
       if (readErr) throw readErr;
@@ -499,9 +501,11 @@ async function startServer() {
       }
 
       // Delete from storage
-      if (fileId) {
+      // Foto 1 + fotos extra (_2, _3): ninguna debe quedar huérfana en el storage
+      const filesToRemove = [fileId, prod?.file_path_2, prod?.file_path_3].filter(Boolean);
+      if (filesToRemove.length > 0) {
         try {
-          await supabase.storage.from('product-photos').remove([fileId]);
+          await supabase.storage.from('product-photos').remove(filesToRemove);
         } catch (storageErr: any) {
           console.warn("Storage deletion error (might have been deleted already):", storageErr.message);
         }
@@ -523,7 +527,7 @@ async function startServer() {
 
       const supabase = getSupabaseAdmin();
       const docIds = items.map((i: any) => i.docId).filter(Boolean);
-      const fileIds = items.map((i: any) => i.fileId).filter(Boolean);
+      const fileIds: string[] = items.map((i: any) => i.fileId).filter(Boolean);
 
       // Leer los UPCs ANTES de borrar para conservarlos en el inventario (en bloques para soportar >1000)
       const upcsSet = new Set<string>();
@@ -532,10 +536,13 @@ async function startServer() {
         const chunk = docIds.slice(i, i + CHUNK);
         const { data: prods, error: readErr } = await supabase
           .from('products')
-          .select('upc')
+          .select('*')
           .in('id', chunk);
         if (readErr) throw readErr;
         for (const p of (prods || [])) {
+          for (const extraPath of [p.file_path_2, p.file_path_3]) {
+            if (extraPath) fileIds.push(extraPath);
+          }
           const u = String(p.upc || '').trim();
           if (u) upcsSet.add(u);
         }

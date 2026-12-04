@@ -179,5 +179,22 @@ Continuación del trabajo iniciado con Antigravity/Gemini.
   - **"Reintentar Estudio IA"**: Reintenta procesar la foto tomada sin tener que volver a enfocar ni disparar la cámara.
   - **"Usar Foto Directa"**: Permite continuar inmediatamente optimizando, centrando y ajustando la foto capturada en canvas blanco cuadrado de 1000x1000px, asegurando que el operador nunca quede bloqueado si los servidores de Google sufren caídas globales.
 
+---
 
+## Bitácora de cambios — 04/12/2026
+
+### Foto con medidas (ancho y alto) y tercera foto
+* **Nuevo panel en el paso de fotos** (`components/MeasurementPanel.tsx`): el operador escribe ancho y alto en cm y crea una copia de la Foto 1 con dos flechas de medida (ancho debajo del producto, alto a su costado derecho). Acepta decimales con coma o punto.
+* **Dibujo en canvas, sin IA** (`services/measurementOverlay.ts`): las medidas salen exactas. Las flechas **nunca caen sobre el producto**: el recuadro detectado se agranda con margen de seguridad y, antes de dibujar, se comprueba que las franjas de las flechas sigan en blanco; si no, se separan más. Las puntas tocan los bordes reales del producto.
+* **Orden de fotos** (`services/photoSlots.ts`): la foto con medidas va **siempre al final**. Con Foto 2 queda como `_3.jpg`; sin Foto 2 queda como `_2.jpg`. La numeración nunca deja huecos.
+* Si el operador vuelve a tomar la Foto 1, la foto con medidas se descarta (dependía de la foto anterior).
+* **Base de datos**: nueva `migracion_tercera_foto.sql` (columnas `image_url_3` y `file_path_3`). **Debe ejecutarse en Supabase antes de publicar**; si falta, la app guarda igual pero sin la foto 3 y lo avisa por consola.
+* **Backend** (`server.ts` y `api/index.ts`): el listado devuelve `imageUrl3`/`fileId3`. Corregido de raíz: al borrar un producto ahora también se borran del storage las fotos 2 y 3 (antes solo se borraba la 1 y las demás quedaban huérfanas).
+* **Interfaz**: confirmación final, grabador de audio, catálogo, visor y descargas (ZIP individual, ZIP masivo y CSV con columna "Archivo Foto 3") soportan hasta 3 fotos.
+* `imageProcessor.ts`: la detección del recuadro del producto se extrajo a `detectProductBounds` y la comparten el centrado de la Foto 1 y la foto con medidas (sin código duplicado).
+
+### Pendientes / notas
+* Ejecutar `migracion_tercera_foto.sql` en Supabase (proyecto `wnuujseqnuouawacewgv`) antes de publicar.
+* Producción: Vercel `stevens-studio-ai` se despliega solo al hacer push a `main` en `cotoss3/stevens-studio-ai`.
+* `server.ts` y `api/index.ts` siguen duplicando la lógica de los endpoints; conviene unificarlos en un módulo compartido.
 

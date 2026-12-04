@@ -20,6 +20,7 @@ export interface AppState {
   upcImage: string | null;
   productImage: string | null;
   productImage2: string | null;
+  measurementImage: string | null;
   audioBase64: string | null;
   transcription: string | null;
   productTitle: string | null;
@@ -36,6 +37,8 @@ export interface Product {
   fileId: string;
   imageUrl2?: string | null;
   fileId2?: string | null;
+  imageUrl3?: string | null;
+  fileId3?: string | null;
   userName?: string;
   createdAt?: string;
   title?: string | null;

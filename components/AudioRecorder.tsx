@@ -14,7 +14,8 @@ interface AudioRecorderProps {
   initialDescription?: string | null;
   initialTranscription?: string | null;
   productImage?: string | null;
-  productImage2?: string | null;
+  /** Fotos adicionales (_2, _3) ya ordenadas; la foto con medidas va siempre al final. */
+  extraPhotos?: string[];
   upcCode?: string | null;
   onViewFullscreen?: (imageUrl: string) => void;
 }
@@ -26,7 +27,7 @@ const AudioRecorder: React.FC<AudioRecorderProps> = ({
   initialDescription = '',
   initialTranscription = '',
   productImage = null,
-  productImage2 = null,
+  extraPhotos = [],
   upcCode = null,
   onViewFullscreen
 }) => {
@@ -372,7 +373,7 @@ const AudioRecorder: React.FC<AudioRecorderProps> = ({
         </div>
 
         {/* VISTA PREVIA DE LAS FOTOS DEL PRODUCTO APROBADAS */}
-        {(productImage || productImage2) && (
+        {(productImage || extraPhotos.length > 0) && (
           <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
             {productImage && (
               <div 
@@ -399,19 +400,20 @@ const AudioRecorder: React.FC<AudioRecorderProps> = ({
               </div>
             )}
 
-            {productImage2 && (
+            {extraPhotos.map((photo, index) => (
               <div 
-                onClick={() => onViewFullscreen?.(productImage2)}
+                key={index}
+                onClick={() => onViewFullscreen?.(photo)}
                 className="p-3 bg-slate-950/80 hover:bg-slate-950 border border-slate-800 hover:border-amber-500/40 rounded-2xl flex items-center justify-between gap-3 cursor-pointer transition-all group shadow-inner"
-                title="Toca para ampliar Foto 2 a pantalla completa"
+                title={`Toca para ampliar Foto ${index + 2} a pantalla completa`}
               >
                 <div className="flex items-center gap-3">
                   <div className="w-12 h-12 rounded-xl overflow-hidden bg-white border border-slate-700 shrink-0 flex items-center justify-center p-0.5 shadow-sm">
-                    <img src={productImage2} alt="Foto 2" className="w-full h-full object-contain" />
+                    <img src={photo} alt={`Foto ${index + 2}`} className="w-full h-full object-contain" />
                   </div>
                   <div className="text-left">
                     <span className="text-[10px] font-black uppercase tracking-wider text-amber-400 flex items-center gap-1">
-                      <Sparkles size={11} /> Foto 2 (_2.jpg)
+                      <Sparkles size={11} /> Foto {index + 2} (_{index + 2}.jpg)
                     </span>
                     <p className="text-[11px] font-semibold text-slate-300 group-hover:text-white transition-colors">
                       1000×1000 px • Detalle/Secundaria
@@ -422,7 +424,7 @@ const AudioRecorder: React.FC<AudioRecorderProps> = ({
                   <Maximize2 size={14} />
                 </span>
               </div>
-            )}
+            ))}
           </div>
         )}
 

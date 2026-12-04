@@ -1,4 +1,99 @@
 /**
+ * imageProcessor.ts
+ * -----------------
+ * Utilidades de imagen para las fotos de producto:
+ *  - detectProductBounds: encuentra el recuadro que ocupa el producto sobre su fondo.
+ *  - processAndResizeProductImage: centra y escala el producto a 1000x1000 px sobre fondo blanco.
+ * La foto con medidas (measurementOverlay.ts) reutiliza detectProductBounds.
+ */
+
+/** Rectángulo (en píxeles de la imagen) que ocupa el producto. */
+export interface ProductBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+/**
+ * Detecta el recuadro del producto ignorando el fondo (blanco puro, transparente o del color de las esquinas).
+ * Si no encuentra producto, devuelve la imagen completa menos el margen de seguridad.
+ */
+export function detectProductBounds(ctx: CanvasRenderingContext2D, width: number, height: number): ProductBounds {
+  const data = ctx.getImageData(0, 0, width, height).data;
+
+  let minX = width;
+  let maxX = 0;
+  let minY = height;
+  let maxY = 0;
+  let foundProductPixels = false;
+
+  // Sample corner colors (slightly offset from absolute edges to avoid solid borders if any)
+  const samples = [
+    { x: 5, y: 5 },
+    { x: width - 6, y: 5 },
+    { x: 5, y: height - 6 },
+    { x: width - 6, y: height - 6 }
+  ];
+
+  let sumR = 0, sumG = 0, sumB = 0, count = 0;
+  samples.forEach(s => {
+    if (s.x >= 0 && s.x < width && s.y >= 0 && s.y < height) {
+      const idx = (s.y * width + s.x) * 4;
+      sumR += data[idx];
+      sumG += data[idx + 1];
+      sumB += data[idx + 2];
+      count++;
+    }
+  });
+
+  const bgR = count > 0 ? sumR / count : 255;
+  const bgG = count > 0 ? sumG / count : 255;
+  const bgB = count > 0 ? sumB / count : 255;
+
+  // Ignore a 15-pixel border around the edges of the image to bypass compression artifacts,
+  // vignetting, or thin black borders that might warp the bounding box.
+  const borderMargin = Math.min(15, Math.floor(Math.min(width, height) * 0.05));
+
+  for (let y = borderMargin; y < height - borderMargin; y++) {
+    for (let x = borderMargin; x < width - borderMargin; x++) {
+      const index = (y * width + x) * 4;
+      const r = data[index];
+      const g = data[index + 1];
+      const b = data[index + 2];
+      const a = data[index + 3];
+
+      // If it's transparent, it's definitely background
+      const isTransparent = a < 30;
+
+      // Check distance from estimated corner background color
+      const diffFromBg = Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB);
+
+      // A pixel is background if it's transparent, very close to corner colors, or near pure white
+      const isBackground = isTransparent || diffFromBg < 35 || (r >= 244 && g >= 244 && b >= 244);
+
+      if (!isBackground) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        foundProductPixels = true;
+      }
+    }
+  }
+
+  // If no product pixels found (fallback), use full image (minus margins)
+  if (!foundProductPixels) {
+    minX = borderMargin;
+    maxX = width - 1 - borderMargin;
+    minY = borderMargin;
+    maxY = height - 1 - borderMargin;
+  }
+
+  return { minX, maxX, minY, maxY };
+}
+
+/**
  * Utility to process product images for professional e-commerce requirements:
  * 1. Guarantees output is exactly 1000x1000 pixels.
  * 2. Scans the non-white/transparent product bounds.
@@ -27,77 +122,8 @@ export async function processAndResizeProductImage(
         }
 
         tempCtx.drawImage(img, 0, 0);
-        const imageData = tempCtx.getImageData(0, 0, img.width, img.height);
-        const data = imageData.data;
-
         // Step 2: Detect bounding box of the actual product (ignoring pure white e-commerce background)
-        let minX = img.width;
-        let maxX = 0;
-        let minY = img.height;
-        let maxY = 0;
-        let foundProductPixels = false;
-
-        // Sample corner colors (slightly offset from absolute edges to avoid solid borders if any)
-        const samples = [
-          { x: 5, y: 5 },
-          { x: img.width - 6, y: 5 },
-          { x: 5, y: img.height - 6 },
-          { x: img.width - 6, y: img.height - 6 }
-        ];
-
-        let sumR = 0, sumG = 0, sumB = 0, count = 0;
-        samples.forEach(s => {
-          if (s.x >= 0 && s.x < img.width && s.y >= 0 && s.y < img.height) {
-            const idx = (s.y * img.width + s.x) * 4;
-            sumR += data[idx];
-            sumG += data[idx + 1];
-            sumB += data[idx + 2];
-            count++;
-          }
-        });
-
-        const bgR = count > 0 ? sumR / count : 255;
-        const bgG = count > 0 ? sumG / count : 255;
-        const bgB = count > 0 ? sumB / count : 255;
-
-        // Ignore a 15-pixel border around the edges of the image to bypass compression artifacts,
-        // vignetting, or thin black borders that might warp the bounding box.
-        const borderMargin = Math.min(15, Math.floor(Math.min(img.width, img.height) * 0.05));
-
-        for (let y = borderMargin; y < img.height - borderMargin; y++) {
-          for (let x = borderMargin; x < img.width - borderMargin; x++) {
-            const index = (y * img.width + x) * 4;
-            const r = data[index];
-            const g = data[index + 1];
-            const b = data[index + 2];
-            const a = data[index + 3];
-
-            // If it's transparent, it's definitely background
-            const isTransparent = a < 30;
-
-            // Check distance from estimated corner background color
-            const diffFromBg = Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB);
-
-            // A pixel is background if it's transparent, very close to corner colors, or near pure white
-            const isBackground = isTransparent || diffFromBg < 35 || (r >= 244 && g >= 244 && b >= 244);
-
-            if (!isBackground) {
-              if (x < minX) minX = x;
-              if (x > maxX) maxX = x;
-              if (y < minY) minY = y;
-              if (y > maxY) maxY = y;
-              foundProductPixels = true;
-            }
-          }
-        }
-
-        // If no product pixels found (fallback), use full image (minus margins)
-        if (!foundProductPixels) {
-          minX = borderMargin;
-          maxX = img.width - 1 - borderMargin;
-          minY = borderMargin;
-          maxY = img.height - 1 - borderMargin;
-        }
+        const { minX, maxX, minY, maxY } = detectProductBounds(tempCtx, img.width, img.height);
 
         const productWidth = maxX - minX + 1;
         const productHeight = maxY - minY + 1;

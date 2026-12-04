@@ -327,6 +327,8 @@ app.get("/api/admin/products", async (req, res) => {
       fileId: p.file_path,
       imageUrl2: p.image_url_2 || null,
       fileId2: p.file_path_2 || null,
+      imageUrl3: p.image_url_3 || null,
+      fileId3: p.file_path_3 || null,
       userName: p.user_name,
       createdAt: p.created_at,
       title: p.title || '',
@@ -440,7 +442,7 @@ app.post("/api/admin/delete-product", async (req, res) => {
     const supabase = getSupabaseAdmin();
     const { data: prod, error: readErr } = await supabase
       .from('products')
-      .select('upc')
+      .select('*')
       .eq('id', docId)
       .maybeSingle();
     if (readErr) throw readErr;
@@ -454,9 +456,11 @@ app.post("/api/admin/delete-product", async (req, res) => {
         .upsert([{ upc: upcToKeep }], { onConflict: 'upc', ignoreDuplicates: true });
     }
 
-    if (fileId) {
+    // Foto 1 + fotos extra (_2, _3): ninguna debe quedar huérfana en el storage
+    const filesToRemove = [fileId, prod?.file_path_2, prod?.file_path_3].filter(Boolean);
+    if (filesToRemove.length > 0) {
       try {
-        await supabase.storage.from('product-photos').remove([fileId]);
+        await supabase.storage.from('product-photos').remove(filesToRemove);
       } catch (storageErr: any) {
         console.warn("Storage deletion error:", storageErr.message);
       }
@@ -478,7 +482,7 @@ app.post("/api/admin/delete-products-mass", async (req, res) => {
 
     const supabase = getSupabaseAdmin();
     const docIds = items.map((i: any) => i.docId).filter(Boolean);
-    const fileIds = items.map((i: any) => i.fileId).filter(Boolean);
+    const fileIds: string[] = items.map((i: any) => i.fileId).filter(Boolean);
 
     const upcsSet = new Set<string>();
     const CHUNK = 200;
@@ -486,10 +490,13 @@ app.post("/api/admin/delete-products-mass", async (req, res) => {
       const chunk = docIds.slice(i, i + CHUNK);
       const { data: prods, error: readErr } = await supabase
         .from('products')
-        .select('upc')
+        .select('*')
         .in('id', chunk);
       if (readErr) throw readErr;
       for (const p of (prods || [])) {
+        for (const extraPath of [p.file_path_2, p.file_path_3]) {
+          if (extraPath) fileIds.push(extraPath);
+        }
         const u = String(p.upc || '').trim();
         if (u) upcsSet.add(u);
       }
