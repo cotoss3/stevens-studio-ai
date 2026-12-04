@@ -227,12 +227,13 @@ const App: React.FC = () => {
   const [dateRange, setDateRange] = useState({ start: '', end: '' });
   const [usersList, setUsersList] = useState<any[]>([]);
   const [photosList, setPhotosList] = useState<any[]>([]);
+  const [photosTotalCount, setPhotosTotalCount] = useState<number>(0);
   const [isAdminActionLoading, setIsAdminActionLoading] = useState(false);
   
   // Advanced Catalog States
   const [filterStartDate, setFilterStartDate] = useState('');
   const [filterEndDate, setFilterEndDate] = useState('');
-  const [selectedPhotos, setSelectedPhotos] = useState<Set<string>>(new Set());
+  const [selectedPhotos, setSelectedPhotos] = useState<Map<string, any>>(new Map());
   const [gridSize, setGridSize] = useState<'small' | 'medium' | 'large'>('medium');
   const [photosCurrentPage, setPhotosCurrentPage] = useState<number>(1);
   const PHOTOS_PER_PAGE = 20;
@@ -924,6 +925,35 @@ const App: React.FC = () => {
     }
   };
 
+  const fetchPhotosPage = async (page: number, pageSize: number, startDate: string, endDate: string) => {
+    const query = new URLSearchParams({
+      page: String(page),
+      pageSize: String(pageSize)
+    });
+    if (startDate) query.append('startDate', startDate);
+    if (endDate) query.append('endDate', endDate);
+    const res = await fetch('/api/admin/products?' + query.toString()).then(r => r.json());
+    if (res.error) throw new Error(res.error);
+    return res as { items: any[]; total: number; page: number; pageSize: number; totalPages: number };
+  };
+
+  /** Carga todas las fotos que coinciden con el filtro en bloques de 500 (sin tope de 1000 ni exceso de payload). */
+  const fetchAllFilteredPhotos = async (onProgress?: (loaded: number, total: number) => void) => {
+    const BATCH_SIZE = 500;
+    const all: any[] = [];
+    let page = 1;
+    let total = 0;
+    while (true) {
+      const res = await fetchPhotosPage(page, BATCH_SIZE, filterStartDate, filterEndDate);
+      total = res.total;
+      all.push(...(res.items || []));
+      onProgress?.(all.length, total);
+      if (all.length >= total || (res.items || []).length < BATCH_SIZE) break;
+      page += 1;
+    }
+    return all;
+  };
+
   const loadAdminData = async () => {
     setIsAdminActionLoading(true);
     setAdminErrorMsg(null);
@@ -938,9 +968,12 @@ const App: React.FC = () => {
         if (res.error) throw new Error(res.error);
         setUsersList(res);
       } else if (adminSection === 'photos') {
-        const res = await fetch('/api/admin/products?limit=5000').then(r => r.json());
-        if (res.error) throw new Error(res.error);
-        setPhotosList(res);
+        const res = await fetchPhotosPage(photosCurrentPage, PHOTOS_PER_PAGE, filterStartDate, filterEndDate);
+        setPhotosList(res.items || []);
+        setPhotosTotalCount(res.total ?? 0);
+        if (photosCurrentPage > res.totalPages) {
+          setPhotosCurrentPage(res.totalPages);
+        }
       }
     } catch (err: any) {
       setAdminErrorMsg(err.message || "Error al cargar datos administrativos.");
@@ -951,10 +984,18 @@ const App: React.FC = () => {
 
   useEffect(() => {
     if (state.user && state.step === AppStep.ADMIN_DASHBOARD) {
-      loadAdminData();
+      if (adminSection !== 'photos') {
+        loadAdminData();
+      }
       loadUpcsCount();
     }
   }, [state.step, adminSection]);
+
+  useEffect(() => {
+    if (state.user && state.step === AppStep.ADMIN_DASHBOARD && adminSection === 'photos') {
+      loadAdminData();
+    }
+  }, [state.step, adminSection, photosCurrentPage, filterStartDate, filterEndDate]);
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1062,7 +1103,7 @@ const App: React.FC = () => {
     }
   };
 
-  const handleMassDelete = async (displayedPhotos: any[]) => {
+  const handleMassDelete = async () => {
     if (selectedPhotos.size === 0) return;
     if (!confirm(`¿Estás seguro de eliminar ${selectedPhotos.size} fotos? Esta acción no se puede deshacer.\n\nLos UPCs quedarán registrados en el inventario, así que no se podrán volver a fotografiar.`)) return;
 
@@ -1070,7 +1111,7 @@ const App: React.FC = () => {
     setAdminErrorMsg(null);
     setAdminSuccessMsg(null);
     try {
-      const items = displayedPhotos.filter(p => selectedPhotos.has(p.$id)).map(p => ({ docId: p.$id, fileId: p.fileId }));
+      const items = Array.from(selectedPhotos.values()).map((p: any) => ({ docId: p.$id, fileId: p.fileId }));
       const res = await fetch('/api/admin/delete-products-mass', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1079,8 +1120,8 @@ const App: React.FC = () => {
 
       if (res.error) throw new Error(res.error);
 
-      setAdminSuccessMsg(`Se eliminaron ${selectedPhotos.size} fotos correctamente.`);
-      setSelectedPhotos(new Set());
+      setAdminSuccessMsg(`Se eliminaron ${items.length} fotos correctamente.`);
+      setSelectedPhotos(new Map());
       loadAdminData();
       loadUpcsCount();
     } catch (err: any) {
@@ -1311,19 +1352,30 @@ const App: React.FC = () => {
     }
   };
 
-  /** Descarga solo las fotos seleccionadas. */
-  const handleMassDownload = async (displayedPhotos: any[]) => {
-    const selectedList = displayedPhotos.filter(p => selectedPhotos.has(p.$id));
+  /** Descarga solo las fotos seleccionadas (incluso entre distintas páginas). */
+  const handleMassDownload = async () => {
+    const selectedList = Array.from(selectedPhotos.values());
     if (selectedList.length === 0) return;
     await downloadPhotosAsZip(selectedList, 'seleccion');
   };
 
-  /** Descarga todas las fotos visibles con el filtro actual. */
-  const handleDownloadAllZip = async (displayedPhotos: any[]) => {
-    if (displayedPhotos.length === 0) return;
-    if (displayedPhotos.length > 200 &&
-        !confirm(`Vas a descargar ${displayedPhotos.length} fotos en un ZIP. Puede tardar varios minutos. ¿Continuar?`)) return;
-    await downloadPhotosAsZip(displayedPhotos, 'todas');
+  /** Descarga todas las fotos del catálogo con el filtro actual, cargándolas por lotes. */
+  const handleDownloadAllZip = async () => {
+    if (photosTotalCount === 0) return;
+    if (photosTotalCount > 200 &&
+        !confirm(`Vas a descargar ${photosTotalCount} fotos en un ZIP. Puede tardar varios minutos. ¿Continuar?`)) return;
+    setIsAdminActionLoading(true);
+    setAdminErrorMsg(null);
+    try {
+      const allPhotos = await fetchAllFilteredPhotos((loaded, total) => {
+        setZipProgress(`Cargando catálogo (${loaded}/${total})...`);
+      });
+      await downloadPhotosAsZip(allPhotos, 'todas');
+    } catch (err: any) {
+      setAdminErrorMsg(err.message || "Error al cargar el catálogo completo para el ZIP.");
+      setZipProgress(null);
+      setIsAdminActionLoading(false);
+    }
   };
 
   const handleDeleteProduct = async (docId: string, fileId: string) => {
@@ -1352,55 +1404,56 @@ const App: React.FC = () => {
 
   const isDashboardRoute = window.location.pathname.includes('dashboard');
 
-  // Derived states and handlers for Mass Actions & Pagination (20 photos per page)
-  const displayedPhotos = photosList.filter(p => {
-    if (!filterStartDate && !filterEndDate) return true;
-    const pDate = new Date(p.createdAt).toISOString().split('T')[0];
-    if (filterStartDate && filterEndDate) return pDate >= filterStartDate && pDate <= filterEndDate;
-    if (filterStartDate) return pDate >= filterStartDate;
-    if (filterEndDate) return pDate <= filterEndDate;
-    return true;
-  });
-
-  const totalPhotosPages = Math.max(1, Math.ceil(displayedPhotos.length / PHOTOS_PER_PAGE));
+  // Derived states and handlers for Mass Actions & Server-Side Pagination (20 photos per page)
+  const displayedPhotos = photosList;
+  const totalPhotosPages = Math.max(1, Math.ceil(photosTotalCount / PHOTOS_PER_PAGE));
   const safePhotosPage = Math.min(Math.max(1, photosCurrentPage), totalPhotosPages);
   const photosStartIndex = (safePhotosPage - 1) * PHOTOS_PER_PAGE;
-  const photosEndIndex = Math.min(photosStartIndex + PHOTOS_PER_PAGE, displayedPhotos.length);
-  const paginatedPhotos = displayedPhotos.slice(photosStartIndex, photosEndIndex);
+  const photosEndIndex = Math.min(photosStartIndex + displayedPhotos.length, photosTotalCount);
+  const paginatedPhotos = displayedPhotos;
 
-  // Selection states (current page vs global persistent selection)
+  // Selection states (current page vs global persistent selection across all pages)
   const selectedOnCurrentPage = paginatedPhotos.filter(p => selectedPhotos.has(p.$id));
   const isCurrentPageFullySelected = paginatedPhotos.length > 0 && selectedOnCurrentPage.length === paginatedPhotos.length;
   const isCurrentPagePartiallySelected = selectedOnCurrentPage.length > 0 && !isCurrentPageFullySelected;
-  const areAllDisplayedSelected = displayedPhotos.length > 0 && selectedPhotos.size === displayedPhotos.length;
+  const areAllDisplayedSelected = photosTotalCount > 0 && selectedPhotos.size >= photosTotalCount;
 
-  const toggleSelection = (id: string) => {
-    const next = new Set(selectedPhotos);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
+  const toggleSelection = (photo: any) => {
+    const next = new Map(selectedPhotos);
+    if (next.has(photo.$id)) next.delete(photo.$id);
+    else next.set(photo.$id, photo);
     setSelectedPhotos(next);
   };
 
   const toggleSelectCurrentPage = () => {
-    const next = new Set(selectedPhotos);
+    const next = new Map(selectedPhotos);
     if (isCurrentPageFullySelected) {
       paginatedPhotos.forEach(p => next.delete(p.$id));
     } else {
-      paginatedPhotos.forEach(p => next.add(p.$id));
+      paginatedPhotos.forEach(p => next.set(p.$id, p));
     }
     setSelectedPhotos(next);
   };
 
-  const toggleSelectAllDisplayed = () => {
+  const toggleSelectAllDisplayed = async () => {
     if (areAllDisplayedSelected) {
-      setSelectedPhotos(new Set());
-    } else {
-      setSelectedPhotos(new Set(displayedPhotos.map(p => p.$id)));
+      setSelectedPhotos(new Map());
+      return;
+    }
+    setIsAdminActionLoading(true);
+    setAdminErrorMsg(null);
+    try {
+      const allPhotos = await fetchAllFilteredPhotos();
+      setSelectedPhotos(new Map(allPhotos.map(p => [p.$id, p])));
+    } catch (err: any) {
+      setAdminErrorMsg(err.message || "Error al seleccionar todo el catálogo.");
+    } finally {
+      setIsAdminActionLoading(false);
     }
   };
 
   const clearSelection = () => {
-    setSelectedPhotos(new Set());
+    setSelectedPhotos(new Map());
   };
 
   const getPageNumbers = (current: number, total: number) => {
@@ -1828,7 +1881,7 @@ const App: React.FC = () => {
                 <div className="p-6 border-b border-white/60 flex flex-col gap-4 md:flex-row md:items-center justify-between">
                   <div className="flex flex-wrap items-center gap-3">
                     <h3 className="text-xs font-black text-slate-700 uppercase tracking-wider">
-                      Fotos publicadas ({displayedPhotos.length})
+                      Fotos publicadas ({photosTotalCount.toLocaleString('es-PA')})
                     </h3>
                     {totalPhotosPages > 1 && (
                       <span className="text-[11px] font-bold text-slate-600 bg-white/70 px-2.5 py-0.5 rounded-full border border-slate-200 shadow-xs">
@@ -1855,6 +1908,7 @@ const App: React.FC = () => {
                         onChange={(e) => {
                           setFilterStartDate(e.target.value);
                           setPhotosCurrentPage(1);
+                          setSelectedPhotos(new Map());
                         }}
                         className="px-2 py-2 bg-transparent text-[10px] sm:text-xs text-slate-600 font-mono outline-none"
                         title="Fecha Inicio"
@@ -1866,6 +1920,7 @@ const App: React.FC = () => {
                         onChange={(e) => {
                           setFilterEndDate(e.target.value);
                           setPhotosCurrentPage(1);
+                          setSelectedPhotos(new Map());
                         }}
                         className="px-2 py-2 bg-transparent text-[10px] sm:text-xs text-slate-600 font-mono outline-none"
                         title="Fecha Fin"
@@ -1873,7 +1928,7 @@ const App: React.FC = () => {
                     </div>
                     
                     {(filterStartDate || filterEndDate) && (
-                      <button onClick={() => { setFilterStartDate(''); setFilterEndDate(''); setPhotosCurrentPage(1); }} className="text-xs text-slate-500 hover:text-slate-700 font-bold underline">
+                      <button onClick={() => { setFilterStartDate(''); setFilterEndDate(''); setPhotosCurrentPage(1); setSelectedPhotos(new Map()); }} className="text-xs text-slate-500 hover:text-slate-700 font-bold underline">
                         Quitar Filtro
                       </button>
                     )}
@@ -1881,7 +1936,7 @@ const App: React.FC = () => {
                 </div>
 
                 {/* Mass Actions Bar */}
-                {displayedPhotos.length > 0 && (
+                {photosTotalCount > 0 && (
                   <div className="px-4 md:px-6 py-3 bg-white/60 backdrop-blur-md border-b border-white/60 flex flex-wrap items-center justify-between gap-3">
                     <div className="flex flex-wrap items-center gap-2.5">
                       {/* Checkbox para la página actual */}
@@ -1902,13 +1957,14 @@ const App: React.FC = () => {
                       <button
                         type="button"
                         onClick={toggleSelectAllDisplayed}
-                        className={`px-3 py-1.5 rounded-full text-xs font-bold transition-all border shadow-xs ${
+                        disabled={isAdminActionLoading}
+                        className={`px-3 py-1.5 rounded-full text-xs font-bold transition-all border shadow-xs disabled:opacity-50 ${
                           areAllDisplayedSelected
                             ? 'bg-slate-900 text-white border-slate-900'
                             : 'bg-white/80 hover:bg-white text-slate-700 border-slate-200'
                         }`}
                       >
-                        {areAllDisplayedSelected ? 'Deseleccionar todo' : `Seleccionar catálogo completo (${displayedPhotos.length})`}
+                        {areAllDisplayedSelected ? 'Deseleccionar todo' : `Seleccionar catálogo completo (${photosTotalCount.toLocaleString('es-PA')})`}
                       </button>
 
                       {/* Badge de selección total persistente */}
@@ -1934,15 +1990,15 @@ const App: React.FC = () => {
                         </span>
                       )}
                       <button 
-                        onClick={() => handleDownloadAllZip(displayedPhotos)}
-                        disabled={displayedPhotos.length === 0 || isAdminActionLoading}
+                        onClick={handleDownloadAllZip}
+                        disabled={photosTotalCount === 0 || isAdminActionLoading}
                         className="px-3.5 py-1.5 bg-slate-900 border border-slate-900 text-white hover:bg-slate-800 rounded-full text-[10px] font-bold uppercase tracking-wider disabled:opacity-50 transition-all flex items-center gap-1 shadow-sm cursor-pointer"
                         title="Descargar todas las fotos del catálogo en un ZIP con fotos (_1 y _2) y el archivo productos.csv"
                       >
-                        <Download size={12} /> ZIP Todo ({displayedPhotos.length})
+                        <Download size={12} /> ZIP Todo ({photosTotalCount.toLocaleString('es-PA')})
                       </button>
                       <button 
-                        onClick={() => handleMassDownload(displayedPhotos)}
+                        onClick={handleMassDownload}
                         disabled={selectedPhotos.size === 0 || isAdminActionLoading}
                         className="px-3.5 py-1.5 bg-emerald-600 border border-emerald-600 text-white hover:bg-emerald-700 rounded-full text-[10px] font-bold uppercase tracking-wider disabled:opacity-50 transition-all flex items-center gap-1 shadow-sm cursor-pointer"
                         title="Descargar las fotos seleccionadas en un ZIP con fotos (_1 y _2) y el archivo productos.csv"
@@ -1950,7 +2006,7 @@ const App: React.FC = () => {
                         <Download size={12} /> ZIP Selección ({selectedPhotos.size})
                       </button>
                       <button 
-                        onClick={() => handleMassDelete(displayedPhotos)}
+                        onClick={handleMassDelete}
                         disabled={selectedPhotos.size === 0 || isAdminActionLoading}
                         className="px-3 py-1.5 bg-rose-50 border border-rose-200 text-rose-600 hover:bg-rose-100 rounded-full text-[10px] font-bold uppercase tracking-wider disabled:opacity-50 transition-all flex items-center gap-1"
                         title="Eliminar las fotos seleccionadas"
@@ -1965,7 +2021,7 @@ const App: React.FC = () => {
                 {totalPhotosPages > 1 && (
                   <div className="flex flex-col sm:flex-row items-center justify-between gap-3 px-6 py-2.5 bg-white/40 backdrop-blur-sm border-b border-white/60">
                     <div className="text-xs text-slate-500 font-medium">
-                      Mostrando <span className="font-bold text-slate-800">{displayedPhotos.length > 0 ? photosStartIndex + 1 : 0}–{photosEndIndex}</span> de <span className="font-bold text-slate-800">{displayedPhotos.length}</span> fotos
+                      Mostrando <span className="font-bold text-slate-800">{photosTotalCount > 0 ? photosStartIndex + 1 : 0}–{photosEndIndex}</span> de <span className="font-bold text-slate-800">{photosTotalCount.toLocaleString('es-PA')}</span> fotos
                     </div>
 
                     <div className="flex items-center gap-1">
@@ -2051,13 +2107,13 @@ const App: React.FC = () => {
                               className={`glass-panel border rounded-[20px] overflow-hidden relative cursor-pointer transition-all ${
                                 isSelected ? 'border-brand-gold ring-2 ring-slate-900 bg-white/95 shadow-md' : 'border-white/60 bg-white/70 hover:bg-white/90'
                               }`}
-                              onClick={() => toggleSelection(photo.$id)}
+                              onClick={() => toggleSelection(photo)}
                             >
                               <div className="absolute top-2 left-2 z-10 glass-card/90 p-1 rounded-full backdrop-blur-sm shadow-xs">
                                 <input 
                                   type="checkbox" 
                                   checked={isSelected} 
-                                  onChange={() => toggleSelection(photo.$id)} 
+                                  onChange={() => toggleSelection(photo)} 
                                   onClick={e => e.stopPropagation()} 
                                   className="w-4 h-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900 cursor-pointer"
                                 />
@@ -2125,7 +2181,7 @@ const App: React.FC = () => {
                       {totalPhotosPages > 1 && (
                         <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-6 mt-6 border-t border-slate-200/60">
                           <div className="text-xs text-slate-500 font-medium">
-                            Página <span className="font-bold text-slate-800">{safePhotosPage}</span> de <span className="font-bold text-slate-800">{totalPhotosPages}</span> · Mostrando {photosStartIndex + 1}–{photosEndIndex} de {displayedPhotos.length} fotos
+                            Página <span className="font-bold text-slate-800">{safePhotosPage}</span> de <span className="font-bold text-slate-800">{totalPhotosPages}</span> · Mostrando {photosStartIndex + 1}–{photosEndIndex} de {photosTotalCount.toLocaleString('es-PA')} fotos
                           </div>
 
                           <div className="flex items-center gap-1">

@@ -350,28 +350,10 @@ async function startServer() {
   app.get("/api/admin/products", async (req, res) => {
     try {
       const supabase = getSupabaseAdmin();
-      const limitNum = parseInt(req.query.limit as string) || 1000;
-      let { data, error } = await supabase
-      .from('products')
-      .select('*')
-      .is('deleted_at', null)
-      .order('created_at', { ascending: false })
-      .limit(limitNum);
+      const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : '';
+      const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : '';
 
-    // Si la columna deleted_at aun no existe, listar sin ese filtro
-    if (error && (error.code === '42703' || /deleted_at/i.test(error.message || ''))) {
-      console.warn("[products] deleted_at no existe todavia; listando sin filtro.");
-      ({ data, error } = await supabase
-        .from('products')
-        .select('*')
-        .order('created_at', { ascending: false })
-        .limit(limitNum));
-    }
-
-      if (error) throw error;
-      
-      // Map to structure frontend expects
-      const mappedProducts = (data || []).map(p => ({
+      const mapProduct = (p: any) => ({
         $id: p.id,
         upc: p.upc,
         imageUrl: p.image_url,
@@ -383,8 +365,102 @@ async function startServer() {
         title: p.title || '',
         description: p.description || '',
         transcription: p.transcription || ''
-      }));
-      return res.json(mappedProducts);
+      });
+
+      const applyDateFilters = (query: any) => {
+        if (startDate) query = query.gte('created_at', `${startDate}T00:00:00.000Z`);
+        if (endDate) query = query.lte('created_at', `${endDate}T23:59:59.999Z`);
+        return query;
+      };
+
+      // Modo paginado del servidor: devuelve solo la pagina solicitada + conteo total exacto
+      // (evita limites de 1000 filas de Supabase y limites de payload en Vercel)
+      if (req.query.page !== undefined) {
+        const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
+        const pageSize = Math.min(1000, Math.max(1, parseInt(req.query.pageSize as string, 10) || 20));
+        const from = (page - 1) * pageSize;
+        const to = from + pageSize - 1;
+
+        let query = supabase
+          .from('products')
+          .select('*', { count: 'exact' })
+          .is('deleted_at', null)
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to);
+        query = applyDateFilters(query);
+
+        let { data, count, error } = await query;
+
+        if (error && (error.code === '42703' || /deleted_at/i.test(error.message || ''))) {
+          console.warn("[products] deleted_at no existe todavia; listando sin filtro.");
+          let fallbackQuery = supabase
+            .from('products')
+            .select('*', { count: 'exact' })
+            .order('created_at', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to);
+          fallbackQuery = applyDateFilters(fallbackQuery);
+          ({ data, count, error } = await fallbackQuery);
+        }
+
+        if (error) throw error;
+
+        const total = count ?? 0;
+        const totalPages = Math.max(1, Math.ceil(total / pageSize));
+        return res.json({
+          items: (data || []).map(mapProduct),
+          total,
+          page,
+          pageSize,
+          totalPages
+        });
+      }
+
+      // Modo completo (compatibilidad): pagina internamente en bloques de 1000
+      const rawLimit = req.query.limit ? parseInt(req.query.limit as string, 10) : 0;
+      const maxRows = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : Infinity;
+      const PAGE_SIZE = 1000;
+
+      const allRows: any[] = [];
+      let useDeletedAtFilter = true;
+      let from = 0;
+
+      while (allRows.length < maxRows) {
+        const batchSize = Math.min(PAGE_SIZE, maxRows - allRows.length);
+        let query = supabase
+          .from('products')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, from + batchSize - 1);
+
+        if (useDeletedAtFilter) {
+          query = query.is('deleted_at', null);
+        }
+        query = applyDateFilters(query);
+
+        const { data, error } = await query;
+
+        // Si la columna deleted_at aun no existe, reintentar sin ese filtro
+        if (error && useDeletedAtFilter && (error.code === '42703' || /deleted_at/i.test(error.message || ''))) {
+          console.warn("[products] deleted_at no existe todavia; listando sin filtro.");
+          useDeletedAtFilter = false;
+          from = 0;
+          allRows.length = 0;
+          continue;
+        }
+
+        if (error) throw error;
+
+        const rows = data || [];
+        allRows.push(...rows);
+
+        if (rows.length < batchSize) break;
+        from += rows.length;
+      }
+
+      return res.json(allRows.map(mapProduct));
     } catch (error: any) {
       console.error("Error listing products:", error);
       return res.status(500).json({ error: error.message || "Error al obtener productos" });
@@ -449,39 +525,48 @@ async function startServer() {
       const docIds = items.map((i: any) => i.docId).filter(Boolean);
       const fileIds = items.map((i: any) => i.fileId).filter(Boolean);
 
-      // Leer los UPCs ANTES de borrar para conservarlos en el inventario
-      let upcsToKeep: string[] = [];
-      if (docIds.length > 0) {
+      // Leer los UPCs ANTES de borrar para conservarlos en el inventario (en bloques para soportar >1000)
+      const upcsSet = new Set<string>();
+      const CHUNK = 200;
+      for (let i = 0; i < docIds.length; i += CHUNK) {
+        const chunk = docIds.slice(i, i + CHUNK);
         const { data: prods, error: readErr } = await supabase
           .from('products')
           .select('upc')
-          .in('id', docIds);
+          .in('id', chunk);
         if (readErr) throw readErr;
-        upcsToKeep = Array.from(
-          new Set((prods || []).map((p: any) => String(p.upc).trim()).filter(Boolean))
-        );
+        for (const p of (prods || [])) {
+          const u = String(p.upc || '').trim();
+          if (u) upcsSet.add(u);
+        }
+      }
+      const upcsToKeep = Array.from(upcsSet);
+
+      // Borrado suave masivo en bloques
+      for (let i = 0; i < docIds.length; i += CHUNK) {
+        await softDeleteProducts(supabase, docIds.slice(i, i + CHUNK));
       }
 
-      // Borrado suave masivo
-      if (docIds.length > 0) {
-        await softDeleteProducts(supabase, docIds);
-      }
-
-      // Conservar los UPCs como publicados
+      // Conservar los UPCs como publicados en bloques
       if (upcsToKeep.length > 0) {
-        const { error: keepErr } = await supabase
-          .from('published_upcs')
-          .upsert(upcsToKeep.map(upc => ({ upc })), { onConflict: 'upc', ignoreDuplicates: true });
-        if (keepErr) console.error("[delete-products-mass] no se pudieron conservar los UPCs:", keepErr);
-        else console.log(`[delete-products-mass] ${upcsToKeep.length} UPCs conservados en inventario`);
+        for (let i = 0; i < upcsToKeep.length; i += 500) {
+          const batch = upcsToKeep.slice(i, i + 500).map(upc => ({ upc }));
+          const { error: keepErr } = await supabase
+            .from('published_upcs')
+            .upsert(batch, { onConflict: 'upc', ignoreDuplicates: true });
+          if (keepErr) console.error("[delete-products-mass] no se pudieron conservar los UPCs:", keepErr);
+        }
+        console.log(`[delete-products-mass] ${upcsToKeep.length} UPCs conservados en inventario`);
       }
 
-      // Mass delete from Storage
+      // Mass delete from Storage in chunks
       if (fileIds.length > 0) {
-        try {
-          await supabase.storage.from('product-photos').remove(fileIds);
-        } catch (storageErr: any) {
-          console.warn("Storage mass deletion error:", storageErr.message);
+        for (let i = 0; i < fileIds.length; i += CHUNK) {
+          try {
+            await supabase.storage.from('product-photos').remove(fileIds.slice(i, i + CHUNK));
+          } catch (storageErr: any) {
+            console.warn("Storage mass deletion error:", storageErr.message);
+          }
         }
       }
 
@@ -914,14 +999,25 @@ REGLAS:
         throw new Error(`${error.message}${error.hint ? ' — ' + error.hint : ''}`);
       }
 
-      // 2. UPCs unicos fotografiados en la app
-      const { data: productRows, error: errProducts } = await supabase
-        .from('products')
-        .select('upc');
-      if (errProducts) throw errProducts;
+      // 2. UPCs unicos fotografiados en la app (paginado para superar el limite de 1000 filas de Supabase)
+      const PAGE_SIZE = 1000;
+      const productRows: { upc: any }[] = [];
+      let from = 0;
+      while (true) {
+        const { data: batch, error: errProducts } = await supabase
+          .from('products')
+          .select('upc')
+          .order('id', { ascending: true })
+          .range(from, from + PAGE_SIZE - 1);
+        if (errProducts) throw errProducts;
+        if (!batch || batch.length === 0) break;
+        productRows.push(...batch);
+        if (batch.length < PAGE_SIZE) break;
+        from += batch.length;
+      }
 
       const photoUpcs = Array.from(
-        new Set((productRows || []).map(r => String(r.upc).trim()).filter(Boolean))
+        new Set(productRows.map(r => String(r.upc).trim()).filter(Boolean))
       );
 
       // 3. Cuantos de esos NO estan ya en el inventario (para no contarlos dos veces)
