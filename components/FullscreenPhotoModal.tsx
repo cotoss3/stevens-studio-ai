@@ -150,7 +150,7 @@ export const FullscreenPhotoModal: React.FC<FullscreenPhotoModalProps> = ({
               )}
             </div>
             <p className="text-[11px] text-slate-400 font-medium">
-              Verifica el estándar Stevens: Fondo blanco puro • 1000x1000 px • Centrado 80%
+              Verifica el estándar Stevens: Fondo blanco puro • 2000x2000 px • Centrado 80%
             </p>
           </div>
         </div>
@@ -310,7 +310,7 @@ export const FullscreenPhotoModal: React.FC<FullscreenPhotoModalProps> = ({
 
           {/* Insignia de Dimensiones */}
           <div className="absolute bottom-3 left-3 bg-slate-950/80 backdrop-blur-md border border-slate-700 text-white px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold pointer-events-none z-10">
-            1000 × 1000 px
+            2000 × 2000 px
           </div>
         </div>
       </div>
@@ -326,7 +326,7 @@ export const FullscreenPhotoModal: React.FC<FullscreenPhotoModalProps> = ({
             <CheckCircle2 size={14} /> Fondo Blanco Puro
           </span>
           <span className="inline-flex items-center gap-1.5 text-emerald-400 text-xs">
-            <CheckCircle2 size={14} /> 1000×1000 px
+            <CheckCircle2 size={14} /> 2000×2000 px
           </span>
           <span className="inline-flex items-center gap-1.5 text-emerald-400 text-xs">
             <CheckCircle2 size={14} /> Centrado ≥80%

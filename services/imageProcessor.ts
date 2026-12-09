@@ -7,6 +7,8 @@
  * La foto con medidas (measurementOverlay.ts) reutiliza detectProductBounds.
  */
 
+import { removeBackground } from '@imgly/background-removal';
+
 /** Rectángulo (en píxeles de la imagen) que ocupa el producto. */
 export interface ProductBounds {
   minX: number;
@@ -94,15 +96,79 @@ export function detectProductBounds(ctx: CanvasRenderingContext2D, width: number
 }
 
 /**
+ * Recorta el fondo mediante segmentación local (@imgly/background-removal)
+ * conservando intactos el 100% de los píxeles originales del producto (cero regeneración borrosa).
+ */
+export async function removeBackgroundPreservingPixels(
+  base64Data: string,
+  onProgress?: (stage: string, progress: number) => void
+): Promise<string> {
+  const inputRes = await fetch(base64Data);
+  const inputBlob = await inputRes.blob();
+
+  const resultBlob = await removeBackground(inputBlob, {
+    model: 'isnet_fp16',
+    output: {
+      format: 'image/png',
+      quality: 1,
+    },
+    progress: (key: string, current: number, total: number) => {
+      if (onProgress && total > 0) {
+        onProgress(key, Math.min(1, current / total));
+      }
+    },
+  });
+
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error('No se pudo leer la imagen recortada.'));
+    reader.readAsDataURL(resultBlob);
+  });
+}
+
+/**
+ * Aplica un realce suave de nitidez (unsharp/sharpen 3x3) sobre los píxeles no blancos
+ * para recuperar crispness tras el redimensionado sin crear halos en el fondo blanco.
+ */
+function applyGentleSharpen(ctx: CanvasRenderingContext2D, width: number, height: number, amount = 0.22): void {
+  const imageData = ctx.getImageData(0, 0, width, height);
+  const src = new Uint8ClampedArray(imageData.data);
+  const dst = imageData.data;
+
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const idx = (y * width + x) * 4;
+      // No tocar fondo blanco puro
+      if (src[idx] >= 250 && src[idx + 1] >= 250 && src[idx + 2] >= 250) continue;
+
+      const top = ((y - 1) * width + x) * 4;
+      const bottom = ((y + 1) * width + x) * 4;
+      const left = (y * width + (x - 1)) * 4;
+      const right = (y * width + (x + 1)) * 4;
+
+      for (let c = 0; c < 3; c++) {
+        const center = src[idx + c];
+        const avgNeighbors = (src[top + c] + src[bottom + c] + src[left + c] + src[right + c]) * 0.25;
+        const sharpened = center + (center - avgNeighbors) * amount;
+        dst[idx + c] = sharpened < 0 ? 0 : sharpened > 255 ? 255 : Math.round(sharpened);
+      }
+    }
+  }
+
+  ctx.putImageData(imageData, 0, 0);
+}
+
+/**
  * Utility to process product images for professional e-commerce requirements:
- * 1. Guarantees output is exactly 1000x1000 pixels.
+ * 1. Guarantees output is 1200x1200 pixels by default (sin upscaling borroso a 2000px).
  * 2. Scans the non-white/transparent product bounds.
- * 3. Scales and centers the product so it covers at least 80% (default 85%) of the canvas.
+ * 3. Scales and centers the product so it covers ~85% of the canvas, capping upscaling at 1.25x.
  * 4. Fills the canvas background with pure absolute white (#FFFFFF).
  */
 export async function processAndResizeProductImage(
   base64Data: string,
-  targetSize = 1000,
+  targetSize = 1200,
   fillPercentage = 0.85
 ): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -145,10 +211,12 @@ export async function processAndResizeProductImage(
         finalCtx.imageSmoothingEnabled = true;
         finalCtx.imageSmoothingQuality = 'high';
 
-        // Step 4: Calculate scale factor so the dominant dimension occupies at least 80% (default 85%) of targetSize
-        const targetProductDimension = targetSize * fillPercentage; // 1000 * 0.85 = 850px
+        // Step 4: Calculate scale factor so the dominant dimension occupies ~85% of targetSize,
+        // pero limitando el estiramiento máximo a 1.25x para evitar que fotos pequeñas se vean borrosas.
+        const targetProductDimension = targetSize * fillPercentage;
         const maxProductDimension = Math.max(productWidth, productHeight);
-        const scale = targetProductDimension / maxProductDimension;
+        const rawScale = targetProductDimension / maxProductDimension;
+        const scale = Math.min(rawScale, 1.25);
 
         const scaledWidth = productWidth * scale;
         const scaledHeight = productHeight * scale;
@@ -170,8 +238,11 @@ export async function processAndResizeProductImage(
           scaledHeight
         );
 
-        // Export high-definition Full HD JPG image (98% quality)
-        const processedBase64 = finalCanvas.toDataURL('image/jpeg', 0.98);
+        // Realce suave de nitidez tras el reescalado
+        applyGentleSharpen(finalCtx, targetSize, targetSize, 0.22);
+
+        // Export high-definition JPG image (96% quality)
+        const processedBase64 = finalCanvas.toDataURL('image/jpeg', 0.96);
         resolve(processedBase64);
       } catch (err) {
         reject(err);

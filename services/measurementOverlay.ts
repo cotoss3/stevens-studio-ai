@@ -19,21 +19,21 @@
  */
 import { detectProductBounds } from './imageProcessor';
 
-const CANVAS_SIZE = 1000;
-const OUTER_MARGIN = 50; // aire entre el conjunto y el borde de la foto
-const SAFETY_PAD = 12; // px extra alrededor del recuadro detectado del producto
-const ARROW_GAP = 30; // separación mínima entre el producto y su flecha
-const GAP_STEP = 10; // cuánto se aleja la flecha cada vez que toca el producto
-const MAX_EXTRA_GAP = 60; // tope de separación extra
-const LABEL_ZONE = 70; // espacio reservado para el texto de la medida
-const ARROW_LENGTH = 16;
-const ARROW_HALF_WIDTH = 6;
-const LINE_WIDTH = 2;
+const CANVAS_SIZE = 1200;
+const OUTER_MARGIN = 60; // aire entre el conjunto y el borde de la foto
+const SAFETY_PAD = 14; // px extra alrededor del recuadro detectado del producto
+const ARROW_GAP = 36; // separación mínima entre el producto y su flecha
+const GAP_STEP = 12; // cuánto se aleja la flecha cada vez que toca el producto
+const MAX_EXTRA_GAP = 72; // tope de separación extra
+const LABEL_ZONE = 84; // espacio reservado para el texto de la medida
+const ARROW_LENGTH = 20;
+const ARROW_HALF_WIDTH = 8;
+const LINE_WIDTH = 3;
 const CLEAR_THRESHOLD = 235; // un píxel por debajo de este valor ya no es fondo
 const LINE_COLOR = '#1a1a1a';
 const LABEL_COLOR = '#333333';
-const LABEL_FONT = '600 30px Arial, Helvetica, sans-serif';
-const LABEL_OFFSET = 38; // distancia de la flecha al centro del texto
+const LABEL_FONT = '600 36px Arial, Helvetica, sans-serif';
+const LABEL_OFFSET = 46; // distancia de la flecha al centro del texto
 
 interface Layout {
   canvas: HTMLCanvasElement;

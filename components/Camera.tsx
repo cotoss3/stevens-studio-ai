@@ -19,6 +19,7 @@ const Camera: React.FC<CameraProps> = ({ onCapture, label, mode = 'product', isA
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [showGrid, setShowGrid] = useState<boolean>(true);
   const [isFlashing, setIsFlashing] = useState<boolean>(false);
+  const [isCapturing, setIsCapturing] = useState<boolean>(false);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -44,8 +45,8 @@ const Camera: React.FC<CameraProps> = ({ onCapture, label, mode = 'product', isA
       const constraints: MediaStreamConstraints = { 
         video: { 
           facingMode: facing,
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
+          width: { ideal: 3840 },
+          height: { ideal: 2160 },
           // @ts-ignore: focusMode experimental constraint
           focusMode: { ideal: 'continuous' }
         },
@@ -94,23 +95,51 @@ const Camera: React.FC<CameraProps> = ({ onCapture, label, mode = 'product', isA
     setFacingMode(nextFacing);
   };
 
-  const capturePhoto = () => {
-    if (videoRef.current && canvasRef.current) {
-      // Shutter flash effect
-      setIsFlashing(true);
-      setTimeout(() => setIsFlashing(false), 200);
+  const capturePhoto = async () => {
+    if (isCapturing || !videoRef.current || !canvasRef.current) return;
+    setIsCapturing(true);
+    // Shutter flash effect
+    setIsFlashing(true);
+    setTimeout(() => setIsFlashing(false), 200);
 
+    try {
+      // 1. Intentar captura fotográfica real a máxima resolución del sensor con ImageCapture
+      const track = streamRef.current?.getVideoTracks()?.[0];
+      const ImageCaptureCtor = (window as any).ImageCapture;
+      if (track && ImageCaptureCtor) {
+        try {
+          const imageCapture = new ImageCaptureCtor(track);
+          const photoBlob: Blob = await imageCapture.takePhoto();
+          if (photoBlob && photoBlob.size > 0) {
+            const dataUrl = await new Promise<string>((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(String(reader.result));
+              reader.onerror = () => reject(new Error('Error leyendo foto capturada'));
+              reader.readAsDataURL(photoBlob);
+            });
+            stopCamera();
+            onCapture(dataUrl);
+            return;
+          }
+        } catch (icErr) {
+          console.debug('ImageCapture.takePhoto() no disponible o falló, usando frame de video:', icErr);
+        }
+      }
+
+      // 2. Respaldo: capturar frame actual del video a máxima calidad
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      canvas.width = video.videoWidth || 1280;
-      canvas.height = video.videoHeight || 720;
+      canvas.width = video.videoWidth || 1920;
+      canvas.height = video.videoHeight || 1080;
       const ctx = canvas.getContext('2d');
       if (ctx) {
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.90);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.96);
         stopCamera();
         onCapture(dataUrl);
       }
+    } finally {
+      setIsCapturing(false);
     }
   };
 

@@ -674,7 +674,9 @@ async function startServer() {
       }
 
       const candidateModels = [
-        process.env.GEMINI_STUDIO_MODEL || 'gemini-3.1-flash-lite-image',
+        ...(process.env.GEMINI_STUDIO_MODEL ? [process.env.GEMINI_STUDIO_MODEL] : []),
+        'gemini-3.1-flash-image-preview',
+        'gemini-3-pro-image-preview',
         'gemini-2.5-flash-image'
       ];
       const uniqueModels = Array.from(new Set(candidateModels));
@@ -685,10 +687,17 @@ async function startServer() {
 
       for (const currentModel of uniqueModels) {
         try {
+          const supports2K = currentModel.startsWith('gemini-3');
           resultUrl = await executeWithRetry(async () => {
             const client = getGeminiClient();
             const response = await client.models.generateContent({
               model: currentModel,
+              config: {
+                imageConfig: {
+                  aspectRatio: '1:1',
+                  ...(supports2K ? { imageSize: '2K' } : {}),
+                },
+              },
               contents: {
                 parts: [
                   {
@@ -698,7 +707,7 @@ async function startServer() {
                     },
                   },
                   {
-                    text: "Convert this photo into a Full HD, ultra-crisp professional e-commerce studio shot:\n1. Remove the background completely and replace with 100% pure, seamless solid white (hex #FFFFFF).\n2. Center the product cleanly, occupying approximately 80% to 85% of the frame (height or dominant dimension), leaving clean balanced margins.\n3. Apply professional, bright, neutral, high-definition studio lighting across the entire product, eliminating all harsh shadows, glare, human hands/fingers, and background clutter.\n4. STRICT COLOR ACCURACY & FABRIC TONE FIDELITY: Absolutely respect and preserve the exact color shades, undertones, hue, saturation, dye intensity, and color temperature of all fabrics and materials. Do NOT lighten, darken, wash out, warm up, cool down, shift, or artificially enhance any colors. Dark blues must remain exact navy/blue, blacks must remain true black without fading to gray, whites/creams must maintain their exact warm or cool balance, and vibrant shades (reds, greens, pastels, earth tones) must match the real physical fabric 100%.\n5. CRITICAL: PRESERVE EXACT 100% FIDELITY & FABRIC WEAVE. Do NOT alter, hallucinate, blur, smudge, or distort any printed text, typography, numbers, brand logos, fabric patterns, weave textures, knit structures, ribbing, embroidery, stitching, or material finishes. Every fiber, weave, letter, logo, pattern, and detail must remain razor-sharp and 100% identical to the original item in Full HD.\n6. Output ONLY the resulting high-resolution product image without any added external text, borders, or graphics.",
+                    text: "Convert this photo into an Ultra HD 2K, razor-sharp professional e-commerce studio shot:\n1. Remove the background completely and replace with 100% pure, seamless solid white (hex #FFFFFF).\n2. Center the product cleanly, occupying approximately 80% to 85% of the frame (height or dominant dimension), leaving clean balanced margins.\n3. Apply professional, bright, neutral, high-definition studio lighting across the entire product, eliminating all harsh shadows, glare, human hands/fingers, and background clutter.\n4. REMOVE STORE PRICE STICKERS & BARCODE LABELS: Detect and completely remove any temporary retail price stickers, white or colored adhesive price tags (such as stickers showing prices like 9.99, store codes, SKU/UPC barcodes), and adhesive security labels stuck onto the product or its packaging. Seamlessly inpaint and fill the area underneath every removed sticker using the exact surrounding surface texture, fabric weave, knit pattern, color, shading, and material finish of the product so it looks 100% natural and untouched.\n5. STRICT COLOR ACCURACY & FABRIC TONE FIDELITY: Absolutely respect and preserve the exact color shades, undertones, hue, saturation, dye intensity, and color temperature of all fabrics and materials. Do NOT lighten, darken, wash out, warm up, cool down, shift, or artificially enhance any colors. Dark blues must remain exact navy/blue, blacks must remain true black without fading to gray, whites/creams must maintain their exact warm or cool balance, and vibrant shades (reds, greens, pastels, earth tones) must match the real physical fabric 100%.\n6. CRITICAL: PRESERVE EXACT 100% FIDELITY & FABRIC WEAVE. Do NOT alter, hallucinate, blur, smudge, or distort any permanent product branding, manufacturer logos, printed artwork on the item, fabric patterns, weave textures, knit structures, ribbing, embroidery, stitching, or material finishes. Every fiber, weave, permanent logo, pattern, and detail must remain razor-sharp and 100% identical to the original item in crisp 2K detail.\n7. Output ONLY the resulting high-resolution product image without any added external text, borders, or graphics.",
                   },
                 ],
               },

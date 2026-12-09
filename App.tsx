@@ -42,7 +42,7 @@ import MeasurementPanel from './components/MeasurementPanel';
 import FullscreenPhotoModal from './components/FullscreenPhotoModal';
 import { geminiService } from './services/geminiService';
 import { supabase } from './services/supabase';
-import { processAndResizeProductImage } from './services/imageProcessor';
+import { processAndResizeProductImage, removeBackgroundPreservingPixels } from './services/imageProcessor';
 import { drawMeasurementPhoto } from './services/measurementOverlay';
 import { getOrderedPhotos, getProductPhotoUrls } from './services/photoSlots';
 import { createZip, uniqueName } from './services/zipUtils';
@@ -205,7 +205,7 @@ const App: React.FC = () => {
       }
       return {
         badge: 'Etapa 4 de 4',
-        title: 'Perfeccionando imagen 1000x1000 px...',
+        title: 'Perfeccionando imagen 1200x1200 px...',
         subtitle: 'Casi listo. Asegurando el estándar óptimo de la tienda.',
         progress: 92
       };
@@ -504,16 +504,28 @@ const App: React.FC = () => {
       setLastProductRawImage2(image);
     }
 
-    setProcessingMessage(`GENERANDO FOTO ${slot} E-COMMERCE (FONDO BLANCO)...`);
+    setProcessingMessage(`RECORTANDO FONDO FOTO ${slot} EN ALTA NITIDEZ...`);
     setState(prev => ({ ...prev, isProcessing: true, error: null }));
     
     try {
-      const studioImage = await geminiService.transformToStudioShot(image, (attempt, delayMs) => {
-        setProcessingMessage(`REINTENTANDO FOTO ${slot} CON IA (${attempt}/3) EN ${Math.round(delayMs / 1000)}s...`);
-      });
+      let cutoutImage: string;
+      try {
+        cutoutImage = await removeBackgroundPreservingPixels(image, (_stage, pct) => {
+          const percent = Math.round(pct * 100);
+          if (percent > 0 && percent < 100) {
+            setProcessingMessage(`RECORTANDO FONDO FOTO ${slot} (${percent}%)...`);
+          }
+        });
+      } catch (segErr) {
+        console.warn(`[removeBackgroundPreservingPixels] Falló recorte local en foto ${slot}, usando Gemini como respaldo:`, segErr);
+        setProcessingMessage(`REINTENTANDO FOTO ${slot} CON IA...`);
+        cutoutImage = await geminiService.transformToStudioShot(image, (attempt, delayMs) => {
+          setProcessingMessage(`REINTENTANDO FOTO ${slot} CON IA (${attempt}/3) EN ${Math.round(delayMs / 1000)}s...`);
+        });
+      }
       
-      setProcessingMessage(`CENTRANDO FOTO ${slot} (≥80%) Y AJUSTANDO A 1000x1000 px FONDO BLANCO...`);
-      const finalResizedImage = await processAndResizeProductImage(studioImage);
+      setProcessingMessage(`CENTRANDO FOTO ${slot} (≥80%) Y AJUSTANDO A 1200x1200 px FONDO BLANCO...`);
+      const finalResizedImage = await processAndResizeProductImage(cutoutImage);
 
       setState(prev => ({
         ...prev,
@@ -559,7 +571,7 @@ const App: React.FC = () => {
     const rawToUse = slot === 1 ? lastProductRawImage : lastProductRawImage2;
     if (!rawToUse) return;
 
-    setProcessingMessage(`OPTIMIZANDO Y CENTRANDO FOTO ${slot} A 1000x1000 px FONDO BLANCO...`);
+    setProcessingMessage(`OPTIMIZANDO Y CENTRANDO FOTO ${slot} A 1200x1200 px FONDO BLANCO...`);
     setState(prev => ({ ...prev, isProcessing: true, error: null }));
     try {
       const finalResizedImage = await processAndResizeProductImage(rawToUse);
@@ -1188,6 +1200,58 @@ const App: React.FC = () => {
     setPreviewPhotoSlot(1);
   };
 
+  const buildProductExportFiles = (
+    items: Array<{
+      upc: string;
+      title: string;
+      description: string;
+      fileName: string;
+      fileName2?: string;
+      fileName3?: string;
+      userName: string;
+      createdAt: string;
+    }>
+  ) => {
+    const escapeCsv = (val: any) => {
+      if (val === null || val === undefined) return '""';
+      const str = String(val).replace(/"/g, '""');
+      return `"${str}"`;
+    };
+
+    const csvHeader = '\uFEFF"UPC","Título","Descripción","Archivo Foto 1","Archivo Foto 2","Archivo Foto 3","Usuario","Fecha"\r\n';
+    const csvRows = items.map(p =>
+      [
+        escapeCsv(p.upc),
+        escapeCsv(p.title),
+        escapeCsv(p.description),
+        escapeCsv(p.fileName),
+        escapeCsv(p.fileName2 || ''),
+        escapeCsv(p.fileName3 || ''),
+        escapeCsv(p.userName),
+        escapeCsv(p.createdAt)
+      ].join(',')
+    ).join('\r\n');
+
+    const txtContent = items
+      .map(p =>
+        [
+          `UPC: ${p.upc}`,
+          `Título: ${p.title || '(Sin título)'}`,
+          `Descripción: ${p.description || '(Sin descripción)'}`,
+          `Fotos: ${[p.fileName, p.fileName2, p.fileName3].filter(Boolean).join(', ')}`,
+          `Usuario: ${p.userName}`,
+          `Fecha: ${p.createdAt}`
+        ].join('\r\n')
+      )
+      .join('\r\n----------------------------------------\r\n');
+
+    const encoder = new TextEncoder();
+    return {
+      csvBytes: encoder.encode(csvHeader + csvRows),
+      txtBytes: encoder.encode('\uFEFF' + txtContent)
+    };
+  };
+
   const downloadSinglePhoto = async (photo: any) => {
     try {
       const upcClean = photo.upc || 'foto';
@@ -1196,13 +1260,34 @@ const App: React.FC = () => {
       if (slots.filter(Boolean).length > 1) {
         // Empaquetar las fotos en un .zip para que los navegadores móviles y de escritorio las descarguen sin bloqueos
         const entries: ZipEntry[] = [];
+        const fileNames: Record<number, string> = {};
+        const photoDate = photo.createdAt ? new Date(photo.createdAt) : new Date();
         for (let i = 0; i < slots.length; i++) {
           const slotUrl = slots[i];
           if (!slotUrl) continue;
           const buf = await (await fetch(slotUrl)).arrayBuffer();
           const ext = slotUrl.toLowerCase().includes('.png') ? 'png' : 'jpg';
-          entries.push({ name: `${upcClean}_${i + 1}.${ext}`, data: new Uint8Array(buf), date: new Date() });
+          const name = `${upcClean}_${i + 1}.${ext}`;
+          fileNames[i + 1] = name;
+          entries.push({ name, data: new Uint8Array(buf), date: photoDate });
         }
+
+        const { csvBytes, txtBytes } = buildProductExportFiles([
+          {
+            upc: photo.upc || '',
+            title: photo.title || '',
+            description: photo.description || '',
+            fileName: fileNames[1] || '',
+            fileName2: fileNames[2],
+            fileName3: fileNames[3],
+            userName: photo.userName || 'Anónimo',
+            createdAt: photo.createdAt ? new Date(photo.createdAt).toLocaleString() : ''
+          }
+        ]);
+        entries.unshift(
+          { name: 'productos.csv', data: csvBytes, date: new Date() },
+          { name: 'productos.txt', data: txtBytes, date: new Date() }
+        );
 
         const zipBlob = createZip(entries);
         const zipUrl = window.URL.createObjectURL(zipBlob);
@@ -1333,32 +1418,20 @@ const App: React.FC = () => {
 
       if (entries.length === 0) throw new Error("No se pudo descargar ninguna foto.");
 
-      // Único documento complementario: Archivo CSV consolidado (con UTF-8 BOM para apertura perfecta en Excel)
-      const escapeCsv = (val: any) => {
-        if (val === null || val === undefined) return '""';
-        const str = String(val).replace(/"/g, '""');
-        return `"${str}"`;
-      };
-
-      const csvHeader = '\uFEFF"UPC","Título","Descripción","Archivo Foto 1","Archivo Foto 2","Archivo Foto 3","Usuario","Fecha"\r\n';
-      const csvRows = downloadedProducts.map(p =>
-        [
-          escapeCsv(p.upc),
-          escapeCsv(p.title),
-          escapeCsv(p.description),
-          escapeCsv(p.fileName),
-          escapeCsv(p.fileName2 || ''),
-          escapeCsv(p.fileName3 || ''),
-          escapeCsv(p.userName),
-          escapeCsv(p.createdAt)
-        ].join(',')
-      ).join('\r\n');
-
-      entries.push({
-        name: uniqueName('productos.csv', used),
-        data: new TextEncoder().encode(csvHeader + csvRows),
-        date: new Date(),
-      });
+      // Archivos complementarios con nombres/títulos y descripciones al inicio del ZIP
+      const { csvBytes, txtBytes } = buildProductExportFiles(downloadedProducts);
+      entries.unshift(
+        {
+          name: uniqueName('productos.csv', used),
+          data: csvBytes,
+          date: new Date(),
+        },
+        {
+          name: uniqueName('productos.txt', used),
+          data: txtBytes,
+          date: new Date(),
+        }
+      );
 
       setZipProgress('Comprimiendo ZIP...');
       const blob = createZip(entries);
@@ -1374,8 +1447,8 @@ const App: React.FC = () => {
 
       setAdminSuccessMsg(
         failed.length === 0
-          ? `ZIP generado con ${downloadedProducts.length} fotos e información completa (Excel CSV, TXT y JSON).`
-          : `ZIP generado con ${downloadedProducts.length} fotos. No se pudieron descargar ${failed.length}: ${failed.slice(0, 5).join(', ')}${failed.length > 5 ? '...' : ''}`
+          ? `ZIP generado con ${downloadedProducts.length} productos e información completa (productos.csv y productos.txt).`
+          : `ZIP generado con ${downloadedProducts.length} productos. No se pudieron descargar ${failed.length}: ${failed.slice(0, 5).join(', ')}${failed.length > 5 ? '...' : ''}`
       );
     } catch (err: any) {
       setAdminErrorMsg("Error al generar el ZIP: " + err.message);
@@ -3413,7 +3486,7 @@ const App: React.FC = () => {
 
                     {/* Badge de dimension estándar */}
                     <div className="absolute bottom-2 left-2 bg-slate-900/80 backdrop-blur-md border border-slate-700 text-white px-2 py-0.5 rounded-md text-[9px] font-mono font-bold">
-                      {state.upcCode}_{capturingPhotoSlot}.jpg • 1000 × 1000 px
+                      {state.upcCode}_{capturingPhotoSlot}.jpg • 2000 × 2000 px
                     </div>
                   </div>
 
@@ -3637,7 +3710,7 @@ const App: React.FC = () => {
 
                 <div className="text-center">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-amber-400 bg-amber-500/10 px-3 py-1 rounded-full border border-amber-500/20">
-                    ✓ {orderedPhotos.length} {orderedPhotos.length === 1 ? 'Fotografía Lista' : 'Fotografías Listas'} (1000×1000 px)
+                    ✓ {orderedPhotos.length} {orderedPhotos.length === 1 ? 'Fotografía Lista' : 'Fotografías Listas'} (2000×2000 px)
                   </span>
                 </div>
               </div>
