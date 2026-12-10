@@ -623,7 +623,7 @@ async function startServer() {
                     },
                   },
                   {
-                    text: "Extract the barcode UPC number (numeric string) from this image. Only return the digits of the code. If multiple codes are found, return the most prominent one. If no code is found, reply with 'NOT_FOUND'.",
+                    text: "Read the barcode number (digits printed below the bars) in this image with 100% precision. Keep all leading zeros. Do not confuse 0/8, 5/6, 1/7, or 3/8. Only return the exact alphanumeric/numeric code string with no spaces or extra text. If multiple codes appear, return the main product EAN-13/UPC-A/SKU barcode. If no code is readable, reply with 'NOT_FOUND'.",
                   },
                 ],
               },

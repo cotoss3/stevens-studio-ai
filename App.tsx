@@ -43,6 +43,7 @@ import FullscreenPhotoModal from './components/FullscreenPhotoModal';
 import { geminiService } from './services/geminiService';
 import { supabase } from './services/supabase';
 import { processAndResizeProductImage, removeBackgroundPreservingPixels } from './services/imageProcessor';
+import { detectBarcodeNatively, validateBarcodeCode } from './services/barcodeUtils';
 import { drawMeasurementPhoto } from './services/measurementOverlay';
 import { getOrderedPhotos, getProductPhotoUrls } from './services/photoSlots';
 import { createZip, uniqueName } from './services/zipUtils';
@@ -301,8 +302,11 @@ const App: React.FC = () => {
 
 
 
-  // States for Manual UPC input modal and cancel controls
+  // States for Manual / Confirm / Edit UPC modal and cancel controls
   const [showManualUpcModal, setShowManualUpcModal] = useState(false);
+  const [upcModalMode, setUpcModalMode] = useState<'manual' | 'confirm' | 'edit'>('manual');
+  const [upcReadSource, setUpcReadSource] = useState<'native' | 'ai' | 'manual' | null>(null);
+  const [allowInvalidCheckDigit, setAllowInvalidCheckDigit] = useState(false);
   const [manualUpcInput, setManualUpcInput] = useState('');
   const [manualUpcError, setManualUpcError] = useState<string | null>(null);
   const [isCheckingManualUpc, setIsCheckingManualUpc] = useState(false);
@@ -380,11 +384,27 @@ const App: React.FC = () => {
     setCameraKey(k => k + 1);
   };
 
+  const openUpcModal = (mode: 'manual' | 'confirm' | 'edit', initialCode = '', source: 'native' | 'ai' | 'manual' | null = null) => {
+    setUpcModalMode(mode);
+    setUpcReadSource(source);
+    setManualUpcInput(initialCode);
+    setManualUpcError(null);
+    setAllowInvalidCheckDigit(false);
+    setShowManualUpcModal(true);
+  };
+
   const handleManualUpcSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    const cleanCode = manualUpcInput.trim().replace(/[^0-9A-Za-z]/g, '');
-    if (!cleanCode || cleanCode.length < 3) {
+    const validation = validateBarcodeCode(manualUpcInput);
+    const cleanCode = validation.cleanCode;
+
+    if (validation.status === 'invalid_empty') {
       setManualUpcError('Por favor ingresa un código UPC válido (al menos 3 dígitos).');
+      return;
+    }
+
+    if (validation.status === 'invalid_check_digit' && !allowInvalidCheckDigit) {
+      setManualUpcError(`${validation.message} Corrige el número o marca la casilla si estás seguro de que la etiqueta es así.`);
       return;
     }
 
@@ -396,6 +416,12 @@ const App: React.FC = () => {
     }
 
     try {
+      // Si estamos editando y el código no cambió, solo cerramos sin bloquear
+      if (upcModalMode === 'edit' && cleanCode === state.upcCode) {
+        setShowManualUpcModal(false);
+        return;
+      }
+
       const validateRes = await fetch(`/api/products/validate/${cleanCode}`).then(r => r.json());
       if (validateRes.exists) {
         setShowManualUpcModal(false);
@@ -430,49 +456,51 @@ const App: React.FC = () => {
     const abortController = new AbortController();
     upcAbortControllerRef.current = abortController;
 
-    setProcessingMessage('IDENTIFICANDO PRODUCTO...');
+    setProcessingMessage('DECODIFICANDO CÓDIGO DE BARRAS...');
     setState(prev => ({ ...prev, isProcessing: true, error: null, upcImage: image }));
 
-    // Abort after 10 seconds of analysis so operator is never trapped
+    // Abort after 12 seconds of analysis so operator is never trapped
     const timeoutId = setTimeout(() => {
       try {
         abortController.abort(new Error('TIMEOUT'));
       } catch {}
-    }, 10000);
+    }, 12000);
 
     try {
-      // Compress barcode image with high clarity for barcode line reading
-      const compressedImage = await compressBarcodeImage(image, 1200, 0.88);
+      let upc: string | null = null;
+      let source: 'native' | 'ai' = 'native';
 
-      const upc = await geminiService.extractUPC(
-        compressedImage,
-        (attempt, delayMs) => {
-          setProcessingMessage(`REINTENTANDO LECTURA (${attempt}/2) EN ${Math.round(delayMs / 1000)}s...`);
-        },
-        abortController.signal
-      );
+      // 1. Intentar decodificación matemática directa de las barras (sin OCR/IA)
+      const nativeMatch = await detectBarcodeNatively(image);
+      if (nativeMatch?.code) {
+        upc = nativeMatch.code;
+        source = 'native';
+      } else {
+        // 2. Respaldo: OCR con Gemini sobre imagen en alta nitidez
+        setProcessingMessage('LEYENDO DÍGITOS DEL CÓDIGO CON IA...');
+        const compressedImage = await compressBarcodeImage(image, 1600, 0.92);
+        upc = await geminiService.extractUPC(
+          compressedImage,
+          (attempt, delayMs) => {
+            setProcessingMessage(`REINTENTANDO LECTURA (${attempt}/2) EN ${Math.round(delayMs / 1000)}s...`);
+          },
+          abortController.signal
+        );
+        source = 'ai';
+      }
       
       clearTimeout(timeoutId);
 
-      setProcessingMessage('VALIDANDO UPC CON BASE DE DATOS...');
-      const validateRes = await fetch(`/api/products/validate/${upc}`, { signal: abortController.signal }).then(r => r.json());
-      if (validateRes.exists) {
-        throw new Error('DUPLICATE_UPC:' + upc);
-      }
-
-      setState(prev => ({
-        ...prev,
-        upcCode: upc,
-        step: AppStep.PRODUCT_PHOTO,
-        isProcessing: false
-      }));
+      // Abrir modal de confirmación para que el operador valide el número (con foto + dígito verificador GS1)
+      setState(prev => ({ ...prev, isProcessing: false }));
+      openUpcModal('confirm', upc || '', source);
     } catch (err: any) {
       clearTimeout(timeoutId);
       if (abortController.signal.aborted) {
         if (err?.name === 'AbortError' || err?.message === 'TIMEOUT' || abortController.signal.reason?.message === 'TIMEOUT') {
           setState(prev => ({
             ...prev,
-            error: "La lectura del código tomó más de 10s. Puedes escribir el código manualmente o reintentar con mejor luz.",
+            error: "La lectura del código tomó más de 12s. Puedes escribir el código manualmente o reintentar con mejor luz.",
             isProcessing: false
           }));
           return;
@@ -3106,9 +3134,7 @@ const App: React.FC = () => {
                         try { upcAbortControllerRef.current.abort(); } catch {}
                       }
                       setState(prev => ({ ...prev, isProcessing: false }));
-                      setManualUpcInput('');
-                      setManualUpcError(null);
-                      setShowManualUpcModal(true);
+                      openUpcModal('manual', '', 'manual');
                     }}
                     className="w-full sm:w-auto px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer"
                   >
@@ -3151,17 +3177,41 @@ const App: React.FC = () => {
           </div>
         )}
 
-        {/* Modal para digitar UPC manualmente */}
-        {showManualUpcModal && (
-          <div className="fixed inset-0 z-[110] flex items-center justify-center p-6 bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
-            <div className="bg-white rounded-[32px] p-6 sm:p-8 max-w-sm w-full flex flex-col shadow-2xl animate-in zoom-in-95 duration-200 border border-slate-100">
+        {/* Modal para confirmar, validar o editar UPC */}
+        {showManualUpcModal && (() => {
+          const upcValidation = validateBarcodeCode(manualUpcInput);
+          const hasInvalidCheck = upcValidation.status === 'invalid_check_digit';
+          const isConfirmBlocked = !manualUpcInput.trim() || upcValidation.status === 'invalid_empty' || (hasInvalidCheck && !allowInvalidCheckDigit);
+          return (
+          <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 sm:p-6 bg-black/60 backdrop-blur-sm animate-in fade-in duration-200 overflow-y-auto">
+            <div className="bg-white rounded-[32px] p-6 sm:p-8 max-w-md w-full flex flex-col shadow-2xl animate-in zoom-in-95 duration-200 border border-slate-100 my-auto">
               <div className="flex items-center justify-between mb-4">
-                <div className="w-12 h-12 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center">
-                  <Keyboard size={24} className="text-amber-600" />
+                <div className="flex items-center gap-2.5">
+                  <div className={`w-11 h-11 rounded-2xl border flex items-center justify-center ${
+                    upcValidation.status === 'valid'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-600'
+                      : hasInvalidCheck
+                        ? 'bg-rose-50 border-rose-200 text-rose-600'
+                        : 'bg-amber-500/10 border-amber-500/20 text-amber-600'
+                  }`}>
+                    {upcModalMode === 'confirm' ? <Barcode size={22} /> : <Keyboard size={22} />}
+                  </div>
+                  {upcReadSource && upcModalMode === 'confirm' && (
+                    <span className={`px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider border ${
+                      upcReadSource === 'native'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                    }`}>
+                      {upcReadSource === 'native' ? 'Lectura Directa (Barras)' : 'Lectura IA (Verifica dígitos)'}
+                    </span>
+                  )}
                 </div>
                 <button
                   type="button"
-                  onClick={() => setShowManualUpcModal(false)}
+                  onClick={() => {
+                    setShowManualUpcModal(false);
+                    setCameraKey(k => k + 1);
+                  }}
                   className="p-2 text-slate-400 hover:text-slate-600 rounded-full hover:bg-slate-100 transition-colors"
                 >
                   <X size={18} />
@@ -3169,25 +3219,81 @@ const App: React.FC = () => {
               </div>
 
               <h3 className="text-xl font-black text-slate-900 font-display tracking-tight mb-1">
-                Ingresar UPC Manualmente
+                {upcModalMode === 'confirm'
+                  ? 'Confirmar y Validar UPC'
+                  : upcModalMode === 'edit'
+                    ? 'Corregir UPC del Producto'
+                    : 'Ingresar UPC Manualmente'}
               </h3>
-              <p className="text-xs text-slate-500 font-medium mb-5">
-                Escribe o pega los dígitos del código de barras del producto.
+              <p className="text-xs text-slate-500 font-medium mb-4">
+                {upcModalMode === 'confirm'
+                  ? 'Compara el número detectado con la etiqueta antes de tomar las fotos.'
+                  : 'Escribe o corrige los dígitos del código de barras del producto.'}
               </p>
 
-              <form onSubmit={handleManualUpcSubmit} className="space-y-4">
+              {state.upcImage && upcModalMode === 'confirm' && (
+                <div className="mb-4 rounded-2xl overflow-hidden border border-slate-200 bg-slate-950 max-h-40 flex items-center justify-center">
+                  <img src={state.upcImage} alt="Código escaneado" className="max-h-40 w-auto object-contain" />
+                </div>
+              )}
+
+              <form onSubmit={handleManualUpcSubmit} className="space-y-3.5">
                 <div>
                   <label className="text-[10px] font-black uppercase text-slate-400 tracking-wider block mb-1.5">
                     Código de Barras / UPC
                   </label>
                   <input
                     type="text"
+                    inputMode="numeric"
                     autoFocus
                     value={manualUpcInput}
-                    onChange={(e) => setManualUpcInput(e.target.value)}
+                    onChange={(e) => {
+                      setManualUpcInput(e.target.value);
+                      setManualUpcError(null);
+                      setAllowInvalidCheckDigit(false);
+                    }}
                     placeholder="Ej. 7501031311309"
-                    className="w-full px-4 py-3.5 bg-slate-50 border-2 border-slate-200 focus:border-amber-500 focus:bg-white rounded-2xl text-slate-900 font-mono font-bold text-lg tracking-wider outline-none transition-all"
+                    className={`w-full px-4 py-3.5 bg-slate-50 border-2 focus:bg-white rounded-2xl text-slate-900 font-mono font-bold text-xl tracking-wider outline-none transition-all ${
+                      upcValidation.status === 'valid'
+                        ? 'border-emerald-400 focus:border-emerald-500'
+                        : hasInvalidCheck
+                          ? 'border-rose-400 focus:border-rose-500'
+                          : 'border-slate-200 focus:border-amber-500'
+                    }`}
                   />
+
+                  {/* Estado en vivo de validación GS1 */}
+                  {manualUpcInput.trim().length > 0 && (
+                    <div className={`mt-2 px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-2 border ${
+                      upcValidation.status === 'valid'
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        : hasInvalidCheck
+                          ? 'bg-rose-50 text-rose-800 border-rose-200'
+                          : upcValidation.status === 'custom'
+                            ? 'bg-slate-50 text-slate-700 border-slate-200'
+                            : 'bg-amber-50 text-amber-800 border-amber-200'
+                    }`}>
+                      {upcValidation.status === 'valid' ? (
+                        <CheckCircle2 size={15} className="shrink-0 text-emerald-600" />
+                      ) : (
+                        <AlertCircle size={15} className="shrink-0" />
+                      )}
+                      <span>{upcValidation.message}</span>
+                    </div>
+                  )}
+
+                  {hasInvalidCheck && (
+                    <label className="mt-2.5 flex items-start gap-2 cursor-pointer text-[11px] font-semibold text-slate-600 select-none bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={allowInvalidCheckDigit}
+                        onChange={(e) => setAllowInvalidCheckDigit(e.target.checked)}
+                        className="mt-0.5 w-4 h-4 rounded border-slate-300 text-slate-900"
+                      />
+                      <span>Confirmé visualmente la etiqueta y este código es exacto (excepción de dígito verificador).</span>
+                    </label>
+                  )}
+
                   {manualUpcError && (
                     <p className="mt-2 text-xs font-bold text-red-600 flex items-center gap-1">
                       <AlertCircle size={14} className="shrink-0" /> {manualUpcError}
@@ -3204,12 +3310,12 @@ const App: React.FC = () => {
                     }}
                     className="flex-1 py-3 px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs uppercase tracking-wider rounded-xl transition-all cursor-pointer"
                   >
-                    Cancelar
+                    {upcModalMode === 'confirm' ? 'Re-escanear' : 'Cancelar'}
                   </button>
                   <button
                     type="submit"
-                    disabled={isCheckingManualUpc || !manualUpcInput.trim()}
-                    className="flex-1 py-3 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-bold text-xs uppercase tracking-wider rounded-xl transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer"
+                    disabled={isCheckingManualUpc || isConfirmBlocked}
+                    className="flex-1 py-3 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white font-bold text-xs uppercase tracking-wider rounded-xl transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer"
                   >
                     {isCheckingManualUpc ? (
                       <>
@@ -3217,14 +3323,15 @@ const App: React.FC = () => {
                         Validando...
                       </>
                     ) : (
-                      'Continuar'
+                      'Confirmar UPC'
                     )}
                   </button>
                 </div>
               </form>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {state.error && state.error.startsWith('DUPLICATE_UPC:') ? (
           <div className="fixed inset-0 z-[100] flex items-center justify-center p-6 bg-black/60 backdrop-blur-sm animate-in fade-in duration-300">
@@ -3266,11 +3373,7 @@ const App: React.FC = () => {
               <div className="flex flex-wrap gap-2 pt-2 border-t border-rose-200/60 justify-end">
                 <button
                   type="button"
-                  onClick={() => {
-                    setManualUpcInput('');
-                    setManualUpcError(null);
-                    setShowManualUpcModal(true);
-                  }}
+                  onClick={() => openUpcModal('manual', '', 'manual')}
                   className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl flex items-center gap-1.5 shadow transition-colors cursor-pointer"
                 >
                   <Keyboard size={13} className="text-amber-400" /> Escribir UPC manualmente
@@ -3349,11 +3452,7 @@ const App: React.FC = () => {
             />
             <button
               type="button"
-              onClick={() => {
-                setManualUpcInput('');
-                setManualUpcError(null);
-                setShowManualUpcModal(true);
-              }}
+              onClick={() => openUpcModal('manual', '', 'manual')}
               className="mt-6 flex items-center justify-center gap-2 text-xs font-bold text-slate-700 hover:text-slate-950 bg-white hover:bg-slate-50 border border-slate-200/90 hover:border-slate-300 px-5 py-3 rounded-2xl shadow-sm transition-all cursor-pointer"
             >
               <Keyboard size={16} className="text-amber-500" />
@@ -3380,7 +3479,15 @@ const App: React.FC = () => {
               <div className="text-center">
                 <h2 className="text-lg sm:text-2xl font-black text-slate-900 uppercase tracking-tight font-display">Paso 2: Fotos de Estudio</h2>
                 <div className="mt-0.5 sm:mt-1 flex items-center justify-center gap-2">
-                  <span className="text-slate-900 font-mono font-black text-[9px] sm:text-[10px] bg-slate-900/10 px-2.5 sm:px-3 py-0.5 sm:py-1 rounded-full border border-brand-gold/30">UPC: {state.upcCode}</span>
+                  <button
+                    type="button"
+                    onClick={() => openUpcModal('edit', state.upcCode || '', 'manual')}
+                    className="text-slate-900 font-mono font-black text-[9px] sm:text-[10px] bg-slate-900/10 hover:bg-slate-900/20 px-2.5 sm:px-3 py-0.5 sm:py-1 rounded-full border border-brand-gold/30 flex items-center gap-1.5 cursor-pointer transition-colors"
+                    title="Toca para corregir o validar el código UPC"
+                  >
+                    <span>UPC: {state.upcCode}</span>
+                    <span className="text-[8px] uppercase text-amber-700 underline">Editar</span>
+                  </button>
                 </div>
               </div>
               <div className="w-8 sm:w-10" />
