@@ -306,6 +306,7 @@ const App: React.FC = () => {
   const [showManualUpcModal, setShowManualUpcModal] = useState(false);
   const [upcModalMode, setUpcModalMode] = useState<'manual' | 'confirm' | 'edit'>('manual');
   const [upcReadSource, setUpcReadSource] = useState<'native' | 'ai' | 'manual' | null>(null);
+  const [upcMismatchCandidates, setUpcMismatchCandidates] = useState<{ nativeCode?: string; aiCode?: string } | null>(null);
   const [allowInvalidCheckDigit, setAllowInvalidCheckDigit] = useState(false);
   const [manualUpcInput, setManualUpcInput] = useState('');
   const [manualUpcError, setManualUpcError] = useState<string | null>(null);
@@ -384,9 +385,15 @@ const App: React.FC = () => {
     setCameraKey(k => k + 1);
   };
 
-  const openUpcModal = (mode: 'manual' | 'confirm' | 'edit', initialCode = '', source: 'native' | 'ai' | 'manual' | null = null) => {
+  const openUpcModal = (
+    mode: 'manual' | 'confirm' | 'edit',
+    initialCode = '',
+    source: 'native' | 'ai' | 'manual' | null = null,
+    candidates: { nativeCode?: string; aiCode?: string } | null = null
+  ) => {
     setUpcModalMode(mode);
     setUpcReadSource(source);
+    setUpcMismatchCandidates(candidates);
     setManualUpcInput(initialCode);
     setManualUpcError(null);
     setAllowInvalidCheckDigit(false);
@@ -456,7 +463,7 @@ const App: React.FC = () => {
     const abortController = new AbortController();
     upcAbortControllerRef.current = abortController;
 
-    setProcessingMessage('DECODIFICANDO CÓDIGO DE BARRAS...');
+    setProcessingMessage('VERIFICANDO CÓDIGO (BARRAS + IA)...');
     setState(prev => ({ ...prev, isProcessing: true, error: null, upcImage: image }));
 
     // Abort after 12 seconds of analysis so operator is never trapped
@@ -467,33 +474,71 @@ const App: React.FC = () => {
     }, 12000);
 
     try {
-      let upc: string | null = null;
-      let source: 'native' | 'ai' = 'native';
+      const compressedImage = await compressBarcodeImage(image, 1600, 0.92);
 
-      // 1. Intentar decodificación matemática directa de las barras (sin OCR/IA)
-      const nativeMatch = await detectBarcodeNatively(image);
-      if (nativeMatch?.code) {
-        upc = nativeMatch.code;
-        source = 'native';
-      } else {
-        // 2. Respaldo: OCR con Gemini sobre imagen en alta nitidez
-        setProcessingMessage('LEYENDO DÍGITOS DEL CÓDIGO CON IA...');
-        const compressedImage = await compressBarcodeImage(image, 1600, 0.92);
-        upc = await geminiService.extractUPC(
+      // Ejecutar en paralelo: decodificador matemático de barras + lectura visual IA
+      const [nativeResult, aiResult] = await Promise.allSettled([
+        detectBarcodeNatively(image),
+        geminiService.extractUPC(
           compressedImage,
           (attempt, delayMs) => {
             setProcessingMessage(`REINTENTANDO LECTURA (${attempt}/2) EN ${Math.round(delayMs / 1000)}s...`);
           },
           abortController.signal
-        );
-        source = 'ai';
-      }
-      
+        )
+      ]);
+
       clearTimeout(timeoutId);
 
-      // Abrir modal de confirmación para que el operador valide el número (con foto + dígito verificador GS1)
+      const nativeCode = nativeResult.status === 'fulfilled' && nativeResult.value?.code
+        ? validateBarcodeCode(nativeResult.value.code).cleanCode
+        : '';
+      const aiCode = aiResult.status === 'fulfilled' && aiResult.value
+        ? validateBarcodeCode(aiResult.value).cleanCode
+        : '';
+
+      if (!nativeCode && !aiCode) {
+        if (aiResult.status === 'rejected') {
+          throw aiResult.reason;
+        }
+        throw new Error('No se detectó el código UPC. Intenta de nuevo o digítalo.');
+      }
+
+      const nativeCheck = nativeCode ? validateBarcodeCode(nativeCode) : null;
+      const aiCheck = aiCode ? validateBarcodeCode(aiCode) : null;
+
+      // Confirmación automática cuando:
+      // 1) Barras e IA coinciden exactamente (y no falla dígito verificador), o
+      // 2) Solo uno leyó, pero su dígito verificador GS1 es 100% válido.
+      const bothAgree = Boolean(nativeCode && aiCode && nativeCode === aiCode && nativeCheck?.status !== 'invalid_check_digit');
+      const nativeOnlyValid = Boolean(nativeCode && !aiCode && nativeCheck?.status === 'valid');
+      const aiOnlyValid = Boolean(!nativeCode && aiCode && aiCheck?.status === 'valid');
+
+      if (bothAgree || nativeOnlyValid || aiOnlyValid) {
+        const confirmedCode = nativeCode || aiCode;
+        setProcessingMessage('VALIDANDO UPC CON BASE DE DATOS...');
+        const validateRes = await fetch(`/api/products/validate/${confirmedCode}`, { signal: abortController.signal }).then(r => r.json());
+        if (validateRes.exists) {
+          throw new Error('DUPLICATE_UPC:' + confirmedCode);
+        }
+
+        setState(prev => ({
+          ...prev,
+          upcCode: confirmedCode,
+          step: AppStep.PRODUCT_PHOTO,
+          isProcessing: false
+        }));
+        return;
+      }
+
+      // Si hay discrepancia entre Barras e IA, o falta dígito verificador válido, pedir confirmación rápida
       setState(prev => ({ ...prev, isProcessing: false }));
-      openUpcModal('confirm', upc || '', source);
+      const preferredCode = (nativeCheck?.status === 'valid' ? nativeCode : '') || nativeCode || aiCode;
+      const preferredSource: 'native' | 'ai' = preferredCode === nativeCode && nativeCode ? 'native' : 'ai';
+      const mismatch = nativeCode && aiCode && nativeCode !== aiCode
+        ? { nativeCode, aiCode }
+        : null;
+      openUpcModal('confirm', preferredCode, preferredSource, mismatch);
     } catch (err: any) {
       clearTimeout(timeoutId);
       if (abortController.signal.aborted) {
@@ -3234,6 +3279,49 @@ const App: React.FC = () => {
               {state.upcImage && upcModalMode === 'confirm' && (
                 <div className="mb-4 rounded-2xl overflow-hidden border border-slate-200 bg-slate-950 max-h-40 flex items-center justify-center">
                   <img src={state.upcImage} alt="Código escaneado" className="max-h-40 w-auto object-contain" />
+                </div>
+              )}
+
+              {upcMismatchCandidates && upcModalMode === 'confirm' && (
+                <div className="mb-4 p-3 rounded-2xl bg-amber-50 border border-amber-200 space-y-2">
+                  <p className="text-[11px] font-black text-amber-900 uppercase tracking-wider flex items-center gap-1.5">
+                    <AlertCircle size={14} className="text-amber-600 shrink-0" />
+                    Barras e IA leyeron códigos distintos — elige o corrige:
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setManualUpcInput(upcMismatchCandidates.nativeCode || '');
+                        setUpcReadSource('native');
+                        setManualUpcError(null);
+                      }}
+                      className={`px-3 py-2 rounded-xl border text-left transition-all cursor-pointer ${
+                        manualUpcInput === upcMismatchCandidates.nativeCode
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-800 border-amber-200 hover:border-slate-400'
+                      }`}
+                    >
+                      <span className="block text-[9px] font-bold uppercase opacity-75">Barras</span>
+                      <span className="font-mono font-bold text-xs">{upcMismatchCandidates.nativeCode}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setManualUpcInput(upcMismatchCandidates.aiCode || '');
+                        setUpcReadSource('ai');
+                        setManualUpcError(null);
+                      }}
+                      className={`px-3 py-2 rounded-xl border text-left transition-all cursor-pointer ${
+                        manualUpcInput === upcMismatchCandidates.aiCode
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-800 border-amber-200 hover:border-slate-400'
+                      }`}
+                    >
+                      <span className="block text-[9px] font-bold uppercase opacity-75">IA</span>
+                      <span className="font-mono font-bold text-xs">{upcMismatchCandidates.aiCode}</span>
+                    </button>
+                  </div>
                 </div>
               )}
 
