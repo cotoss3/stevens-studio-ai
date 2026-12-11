@@ -1,3 +1,9 @@
+/**
+ * supabase.ts
+ * -----------
+ * Cliente único de Supabase para el navegador (auth, tabla products y Storage).
+ * Las credenciales salen de VITE_SUPABASE_URL y VITE_SUPABASE_ANON_KEY (.env).
+ */
 import { createClient } from '@supabase/supabase-js';
 
 // Lee las variables de entorno inyectadas por Vite (prefijo VITE_ obligatorio)
@@ -15,10 +21,3 @@ export const supabase = createClient(
   VITE_URL || 'https://placeholder.supabase.co',
   VITE_ANON_KEY || 'placeholder'
 );
-
-// Función conservada por compatibilidad con el panel de Configuración en la UI
-// (ya no es necesaria para el caso normal, las credenciales vienen del .env)
-export function updateSupabaseConfig(_url: string, _anonKey: string) {
-  // No-op: la configuración ahora viene de las variables de entorno VITE_
-  // Las variables guardadas en localStorage ya no se usan como fuente de verdad
-}

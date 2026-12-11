@@ -9,7 +9,8 @@
  * y si no la tiene será la _2 (ver services/photoSlots.ts).
  *
  * Este componente solo valida los números y muestra la miniatura; el dibujo vive en
- * services/measurementOverlay.ts y el estado y el guardado los maneja App.tsx.
+ * services/measurementOverlay.ts; el estado lo maneja hooks/useProductPhotoCapture.ts
+ * y el guardado services/productService.ts.
  */
 import React, { useState } from 'react';
 import { Ruler, Maximize2, Trash2, Download } from 'lucide-react';

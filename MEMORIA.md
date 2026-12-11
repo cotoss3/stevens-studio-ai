@@ -19,7 +19,7 @@ Este documento contiene la información histórica, de arquitectura y configurac
 La aplicación permite a los operadores de Stevens catalogar productos físicos de forma ágil siguiendo un flujo asistido por Inteligencia Artificial:
 1. **Identificación (UPC)**: Escaneo del código de barras del producto a través de la cámara trasera y extracción de los dígitos por el modelo Gemini 3.5 Flash.
 2. **Validación de Duplicados**: El código UPC extraído se valida contra la base de datos de Supabase. Si el producto ya fue catalogado, se bloquea la toma de fotografías para evitar duplicados.
-3. **Fotografía de Estudio**: Captura de la foto del producto, procesada con iluminación de estudio e-commerce limpia y brillante en Full HD, fondo blanco puro (#FFFFFF), y **estricta preservación de textos, marcas, costuras y patrones del producto original sin alterarlos**.
+3. **Fotografía de Estudio**: Captura de la foto del producto, procesada con Gemini Flash (`api/_lib/studioShot.ts`; respaldo: recorte local @imgly) con iluminación de estudio e-commerce limpia, fondo blanco puro (#FFFFFF), y **estricta preservación de textos, marcas, costuras y patrones del producto original sin alterarlos**.
 4. **Optimización Visual**: Un algoritmo en el cliente detecta el producto, lo centra perfectamente y lo escala a formato cuadrado exacto de 1000x1000px, ocupando al menos el 80% (85% de su dimensión dominante) sobre fondo blanco puro (#FFFFFF).
 5. **Audio y Ficha Técnica Inteligente (<10s)**: El operador graba una nota de voz corta. La IA (Gemini 3.5 Flash) **prioriza lo que dice el audio** y valida conjuntamente con la fotografía del producto, el UPC y su catálogo de internet para generar un título y descripción comercial exacta en menos de 10 segundos.
 6. **Publicación**: La imagen final optimizada se almacena en Supabase Storage (bucket `product-photos`) con el nombre `{UPC}.jpg` y se registra en la tabla `products` junto con el título, descripción y transcripción de voz.
@@ -196,9 +196,49 @@ Continuación del trabajo iniciado con Antigravity/Gemini.
 ### Pendientes / notas
 * Ejecutar `migracion_tercera_foto.sql` en Supabase (proyecto `wnuujseqnuouawacewgv`) antes de publicar.
 * Producción: Vercel `stevens-studio-ai` se despliega solo al hacer push a `main` en `cotoss3/stevens-studio-ai`.
-* `server.ts` y `api/index.ts` siguen duplicando la lógica de los endpoints; conviene unificarlos en un módulo compartido.
+* `server.ts` y `api/index.ts` siguen duplicando la lógica de los endpoints (la foto de estudio ya está unificada en `api/_lib/studioShot.ts`); conviene unificar el resto igual.
 
 ### Ajuste: ver y descargar la foto con medidas (04/12/2026)
 * El panel de medidas ahora muestra la foto en grande (clic para ampliar) con botones **Ver**, **Descargar** y **Quitar**, e indica el nombre con el que se guardará (`UPC_2.jpg` o `UPC_3.jpg`).
 * El visor a pantalla completa (`FullscreenPhotoModal`) tiene botón **Descargar** para cualquier foto (usa fetch + blob, funciona también con URLs de Supabase).
 * La foto con medidas aparece como miniatura junto a las otras fotos del paso de fotos y en la confirmación final.
+
+### Foto de estudio: Gemini Flash primero, tiempos auditables (11/12/2026)
+* **Causa de las fotos feas**: desde el 09/12 el paso de estudio usaba primero el recorte local (`@imgly/background-removal`), que solo quita el fondo (no corrige luz, ni quita manos o stickers, deja bordes dentados). Gemini solo corría si ese recorte fallaba.
+* **Flujo nuevo** (`App.tsx` → `handleCaptureProduct`): la foto se reduce a 2048 px (`downscaleForUpload`) → Gemini → si falla o se pasa del tiempo, recorte local como respaldo → centrado a **1000x1000** (`PRODUCT_PHOTO_SIZE`, también usado por la foto con medidas).
+* **Módulo único** `api/_lib/studioShot.ts`: prompt, modelos, tiempos y handler Express; lo usan `server.ts` y `api/index.ts` (ya no duplican este endpoint). Se importa con extensión `.js` porque el paquete es ESM en Vercel.
+* **Modelos (solo Flash)**: `gemini-3.1-flash-image` (estable, 1K) y respaldo `gemini-3.1-flash-lite-image`. Se quitaron `-preview`, Pro y 2.5. Prompt nuevo corto y sin contradicciones; el centrado lo hace el cliente.
+* **Tiempo**: presupuesto total de 30 s con corte por AbortSignal; máximo 2 intentos por modelo solo ante 429/503.
+* **Auditoría**: cada intento queda en los logs de Vercel como `[studio-shot] OK|FALLO model=… attempt=… ms=… inputKB=…`; la respuesta trae `model` y `elapsedMs` y el navegador lo imprime como `[foto-estudio]`.
+* **Variables opcionales**: `GEMINI_STUDIO_MODEL` (modelo que se prueba primero), `GEMINI_STUDIO_IMAGE_SIZE` (1K por defecto), `STUDIO_TIME_BUDGET_MS` (30000 por defecto).
+* `imageProcessor.ts`: `detectProductBounds` ignora esquinas transparentes (los productos negros se tomaban como fondo) y la nitidez ya no se aplica en el borde (evita halos).
+
+## Bitácora de cambios — 11/12/2026 (división de App.tsx)
+
+### Limpieza
+* Borrados sobrantes sin uso: `scratch_app.txt`, `app_tail.txt`, `replacement_content.txt`, `_backup_utf8/`, `services/appwrite.ts` (vacío) y `services/driveService.ts` (Google Drive, nadie lo importaba).
+* `index.html`: fuera el script de Google Sign-In (solo lo usaba driveService) y el `importmap` a esm.sh heredado de AI Studio (Vite ya empaqueta React y lucide). `lang="es"`.
+* `README.md` reescrito en español (correr, compilar, desplegar, base de datos).
+
+### Nueva estructura del frontend
+`App.tsx` pasó de 4.043 líneas a ~55: solo elige pantalla (login, escáner o panel). Ningún archivo nuevo supera 250 líneas y todos tienen encabezado descriptivo.
+* `constants.ts`: versión visible (`APP_VERSION`), bucket, tamaños de página y lotes, límites de la ficha.
+* `types.ts`: tipos de sesión, flujo de captura y panel (sin `any`). `AppStep` quedó solo con los 4 pasos del operador; login/panel ahora son `AppView`.
+* `utils/`: funciones puras (`upcText`, `pagination`, `imageCompression`, `dataUrl`, `download`, `errors`, `processingStages`).
+* `services/`: `apiClient` (único `fetch` a `/api/*`, detecta respuestas que no son JSON), `authService`, `productService` (validar UPC, guardar con respaldo por migraciones faltantes, catálogo, borrado masivo), `productExport` (descargas JPG/ZIP con productos.csv/txt), `adminUsersService`, `reportsService`, `upcInventoryService`.
+* `hooks/`: `useSession` (sesión + URL /dashboard), `useCaptureFlow` (producto en curso), `useUpcScan`, `useProductPhotoCapture`, `useProcessingTimer`, `useFullscreenPhoto`, `useAdminStatus`, `usePublishedCount`, `useReports`, `useAdminUsers`, `useAdminCatalog`, `usePhotoPreview`, `useUpcUpload`.
+* `components/admin/` (panel por secciones), `components/capture/` (pasos del operador y modales), `components/layout/` (encabezado y marco), `components/auth/LoginScreen.tsx`.
+
+### Errores corregidos de raíz durante la división
+* Reportes: el filtro de fechas recargaba con un `setTimeout` que usaba el rango anterior; ahora recarga al cambiar el rango.
+* Panel admin: los avisos de éxito (usuario creado/editado, fotos eliminadas) se borraban al instante porque la recarga limpiaba el mensaje.
+* "Volver a tomar" la Foto 1 desde pantalla completa no descartaba la foto con medidas.
+* Al cerrar sesión quedaba en memoria el producto a medio catalogar del usuario anterior; ahora se descarta y la URL vuelve a `/`.
+* Textos fijos desactualizados: insignia "2000 × 2000 px" (ahora usa `PRODUCT_PHOTO_SIZE`), versión distinta en encabezado y Configuración (ahora `APP_VERSION`), motor de IA "Gemini 2.5", destino "Supabase Catalog (Jorge)", nombre del admin invisible en Configuración.
+* Carga masiva de UPCs: ya no lee el DOM por id; el archivo y el texto son estado controlado.
+* El visor a pantalla completa del operador se monta con portal (la tarjeta usa `backdrop-filter`, que recorta modales fixed).
+* Código muerto eliminado: borrado individual de producto sin botón, `copyOrigin`, visor de pantalla completa del panel que nunca se abría, `updateSupabaseConfig` vacío.
+
+### Pendientes / notas
+* El endpoint `/api/admin/delete-product` ya no lo usa el frontend (solo el borrado masivo); se puede quitar al unificar `server.ts` y `api/index.ts`.
+* `components/AudioRecorder.tsx` (≈700 líneas) es el siguiente candidato a dividir.
