@@ -2,12 +2,58 @@
  * imageProcessor.ts
  * -----------------
  * Utilidades de imagen para las fotos de producto:
- *  - detectProductBounds: encuentra el recuadro que ocupa el producto sobre su fondo.
- *  - processAndResizeProductImage: centra y escala el producto a 1000x1000 px sobre fondo blanco.
- * La foto con medidas (measurementOverlay.ts) reutiliza detectProductBounds.
+ *  - PRODUCT_PHOTO_SIZE: lado de la foto final de la tienda (1000x1000 px). Única fuente de verdad.
+ *  - downscaleForUpload: reduce la foto de la cámara antes de mandarla a Gemini (menos MB y menos tiempo).
+ *  - removeBackgroundPreservingPixels: recorte de fondo local (@imgly). Es el RESPALDO cuando Gemini falla.
+ *  - detectProductBounds: encuentra el recuadro que ocupa el producto sobre su fondo (blanco o transparente).
+ *  - processAndResizeProductImage: centra y escala el producto a PRODUCT_PHOTO_SIZE sobre fondo blanco.
+ * La foto con medidas (measurementOverlay.ts) reutiliza detectProductBounds y PRODUCT_PHOTO_SIZE.
  */
 
 import { removeBackground } from '@imgly/background-removal';
+
+/** Lado en píxeles de la foto final de producto (estándar de la tienda: 1000x1000). */
+export const PRODUCT_PHOTO_SIZE = 1000;
+
+/** Lado máximo de la foto que se envía a Gemini: suficiente detalle y cuerpo de ~1 MB. */
+const UPLOAD_MAX_SIDE = 2048;
+const UPLOAD_JPEG_QUALITY = 0.92;
+
+/** Alfa por debajo del cual un píxel se considera fondo transparente. */
+const TRANSPARENT_ALPHA = 30;
+
+/** Carga un data URL en un elemento Image. */
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('No se pudo cargar la imagen.'));
+    img.src = src;
+  });
+}
+
+/**
+ * Reduce la foto de la cámara a un lado máximo de UPLOAD_MAX_SIDE px (JPEG) para enviarla a Gemini.
+ * Las cámaras actuales entregan 12+ MP; mandarlos completos solo hace más lenta la subida
+ * y puede superar el límite de 4.5 MB del body en Vercel. Si ya es pequeña, se devuelve igual.
+ */
+export async function downscaleForUpload(base64Data: string, maxSide = UPLOAD_MAX_SIDE): Promise<string> {
+  const img = await loadImage(base64Data);
+  const longest = Math.max(img.width, img.height);
+  if (longest <= maxSide && base64Data.startsWith('data:image/jpeg')) return base64Data;
+
+  const scale = Math.min(1, maxSide / longest);
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(img.width * scale);
+  canvas.height = Math.round(img.height * scale);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('No se pudo preparar la foto para enviarla.');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', UPLOAD_JPEG_QUALITY);
+}
 
 /** Rectángulo (en píxeles de la imagen) que ocupa el producto. */
 export interface ProductBounds {
@@ -38,10 +84,13 @@ export function detectProductBounds(ctx: CanvasRenderingContext2D, width: number
     { x: width - 6, y: height - 6 }
   ];
 
+  // Las esquinas transparentes (recorte PNG) no cuentan: su RGB es (0,0,0) y haría que
+  // los productos negros u oscuros se confundieran con el fondo.
   let sumR = 0, sumG = 0, sumB = 0, count = 0;
   samples.forEach(s => {
     if (s.x >= 0 && s.x < width && s.y >= 0 && s.y < height) {
       const idx = (s.y * width + s.x) * 4;
+      if (data[idx + 3] < TRANSPARENT_ALPHA) return;
       sumR += data[idx];
       sumG += data[idx + 1];
       sumB += data[idx + 2];
@@ -66,10 +115,10 @@ export function detectProductBounds(ctx: CanvasRenderingContext2D, width: number
       const a = data[index + 3];
 
       // If it's transparent, it's definitely background
-      const isTransparent = a < 30;
+      const isTransparent = a < TRANSPARENT_ALPHA;
 
       // Check distance from estimated corner background color
-      const diffFromBg = Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB);
+      const diffFromBg = count > 0 ? Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB) : Infinity;
 
       // A pixel is background if it's transparent, very close to corner colors, or near pure white
       const isBackground = isTransparent || diffFromBg < 35 || (r >= 244 && g >= 244 && b >= 244);
@@ -129,7 +178,8 @@ export async function removeBackgroundPreservingPixels(
 
 /**
  * Aplica un realce suave de nitidez (unsharp/sharpen 3x3) sobre los píxeles no blancos
- * para recuperar crispness tras el redimensionado sin crear halos en el fondo blanco.
+ * para recuperar crispness tras el redimensionado. Los píxeles del borde (con algún vecino
+ * blanco) no se tocan: afilarlos dibujaba un halo oscuro alrededor del producto.
  */
 function applyGentleSharpen(ctx: CanvasRenderingContext2D, width: number, height: number, amount = 0.22): void {
   const imageData = ctx.getImageData(0, 0, width, height);
@@ -146,6 +196,7 @@ function applyGentleSharpen(ctx: CanvasRenderingContext2D, width: number, height
       const bottom = ((y + 1) * width + x) * 4;
       const left = (y * width + (x - 1)) * 4;
       const right = (y * width + (x + 1)) * 4;
+      if ([top, bottom, left, right].some(n => src[n] >= 250 && src[n + 1] >= 250 && src[n + 2] >= 250)) continue;
 
       for (let c = 0; c < 3; c++) {
         const center = src[idx + c];
@@ -161,14 +212,14 @@ function applyGentleSharpen(ctx: CanvasRenderingContext2D, width: number, height
 
 /**
  * Utility to process product images for professional e-commerce requirements:
- * 1. Guarantees output is 1200x1200 pixels by default (sin upscaling borroso a 2000px).
+ * 1. Guarantees output is PRODUCT_PHOTO_SIZE x PRODUCT_PHOTO_SIZE (1000x1000) by default.
  * 2. Scans the non-white/transparent product bounds.
  * 3. Scales and centers the product so it covers ~85% of the canvas, capping upscaling at 1.25x.
  * 4. Fills the canvas background with pure absolute white (#FFFFFF).
  */
 export async function processAndResizeProductImage(
   base64Data: string,
-  targetSize = 1200,
+  targetSize = PRODUCT_PHOTO_SIZE,
   fillPercentage = 0.85
 ): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -194,7 +245,7 @@ export async function processAndResizeProductImage(
         const productWidth = maxX - minX + 1;
         const productHeight = maxY - minY + 1;
 
-        // Step 3: Create the final 1000x1000 container canvas
+        // Step 3: Create the final square container canvas
         const finalCanvas = document.createElement('canvas');
         finalCanvas.width = targetSize;
         finalCanvas.height = targetSize;
@@ -250,7 +301,7 @@ export async function processAndResizeProductImage(
     };
 
     img.onerror = (err) => {
-      reject(new Error('Error al cargar la imagen generada por Gemini para su redimensionamiento.'));
+      reject(new Error('No se pudo cargar la foto para centrarla y redimensionarla.'));
     };
   });
 }

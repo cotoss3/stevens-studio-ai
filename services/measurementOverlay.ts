@@ -17,9 +17,9 @@
  * La detección del recuadro del producto se comparte con imageProcessor.ts.
  * El orden de la foto dentro del producto (_2 o _3) lo define photoSlots.ts.
  */
-import { detectProductBounds } from './imageProcessor';
+import { detectProductBounds, PRODUCT_PHOTO_SIZE } from './imageProcessor';
 
-const CANVAS_SIZE = 1200;
+const CANVAS_SIZE = PRODUCT_PHOTO_SIZE;
 const OUTER_MARGIN = 60; // aire entre el conjunto y el borde de la foto
 const SAFETY_PAD = 14; // px extra alrededor del recuadro detectado del producto
 const ARROW_GAP = 36; // separación mínima entre el producto y su flecha

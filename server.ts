@@ -1,7 +1,15 @@
+/**
+ * server.ts
+ * ---------
+ * Servidor Express para desarrollo local (`npm run dev`) y para `npm start`.
+ * Sirve la app con Vite y expone la misma API que api/index.ts (la función de Vercel).
+ * La foto de estudio vive en api/_lib/studioShot.ts, compartida por ambos.
+ */
 import express from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
+import { createStudioShotHandler } from "./api/_lib/studioShot.js";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 
 
@@ -661,98 +669,8 @@ async function startServer() {
     }
   });
 
-  app.post("/api/gemini/transform-studio-shot", async (req, res) => {
-    try {
-      const { base64Image } = req.body;
-      if (!base64Image) {
-        return res.status(400).json({ error: "Falta la imagen" });
-      }
-
-      if (!process.env.GEMINI_API_KEY) {
-        console.error("GEMINI_API_KEY no está configurada en las variables de entorno del servidor.");
-        return res.status(500).json({ error: "La API Key de Gemini no está configurada en el servidor. Por favor, asegúrese de agregarla en Settings > Secrets." });
-      }
-
-      const candidateModels = [
-        ...(process.env.GEMINI_STUDIO_MODEL ? [process.env.GEMINI_STUDIO_MODEL] : []),
-        'gemini-3.1-flash-image-preview',
-        'gemini-3-pro-image-preview',
-        'gemini-2.5-flash-image'
-      ];
-      const uniqueModels = Array.from(new Set(candidateModels));
-      const cleanBase64 = base64Image.split(',')[1] || base64Image;
-
-      let resultUrl: string | null = null;
-      let lastError: any = null;
-
-      for (const currentModel of uniqueModels) {
-        try {
-          const supports2K = currentModel.startsWith('gemini-3');
-          resultUrl = await executeWithRetry(async () => {
-            const client = getGeminiClient();
-            const response = await client.models.generateContent({
-              model: currentModel,
-              config: {
-                imageConfig: {
-                  aspectRatio: '1:1',
-                  ...(supports2K ? { imageSize: '2K' } : {}),
-                },
-              },
-              contents: {
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType: 'image/jpeg',
-                      data: cleanBase64,
-                    },
-                  },
-                  {
-                    text: "Convert this photo into an Ultra HD 2K, razor-sharp professional e-commerce studio shot:\n1. Remove the background completely and replace with 100% pure, seamless solid white (hex #FFFFFF).\n2. Center the product cleanly, occupying approximately 80% to 85% of the frame (height or dominant dimension), leaving clean balanced margins.\n3. Apply professional, bright, neutral, high-definition studio lighting across the entire product, eliminating all harsh shadows, glare, human hands/fingers, and background clutter.\n4. REMOVE STORE PRICE STICKERS & BARCODE LABELS: Detect and completely remove any temporary retail price stickers, white or colored adhesive price tags (such as stickers showing prices like 9.99, store codes, SKU/UPC barcodes), and adhesive security labels stuck onto the product or its packaging. Seamlessly inpaint and fill the area underneath every removed sticker using the exact surrounding surface texture, fabric weave, knit pattern, color, shading, and material finish of the product so it looks 100% natural and untouched.\n5. STRICT COLOR ACCURACY & FABRIC TONE FIDELITY: Absolutely respect and preserve the exact color shades, undertones, hue, saturation, dye intensity, and color temperature of all fabrics and materials. Do NOT lighten, darken, wash out, warm up, cool down, shift, or artificially enhance any colors. Dark blues must remain exact navy/blue, blacks must remain true black without fading to gray, whites/creams must maintain their exact warm or cool balance, and vibrant shades (reds, greens, pastels, earth tones) must match the real physical fabric 100%.\n6. CRITICAL: PRESERVE EXACT 100% FIDELITY & FABRIC WEAVE. Do NOT alter, hallucinate, blur, smudge, or distort any permanent product branding, manufacturer logos, printed artwork on the item, fabric patterns, weave textures, knit structures, ribbing, embroidery, stitching, or material finishes. Every fiber, weave, permanent logo, pattern, and detail must remain razor-sharp and 100% identical to the original item in crisp 2K detail.\n7. Output ONLY the resulting high-resolution product image without any added external text, borders, or graphics.",
-                  },
-                ],
-              },
-            });
-
-            const candidate = response.candidates?.[0];
-            if (!candidate?.content?.parts) {
-              throw new Error("No se pudo generar la imagen de estudio.");
-            }
-
-            for (const part of candidate.content.parts) {
-              if (part.inlineData) {
-                return `data:image/png;base64,${part.inlineData.data}`;
-              }
-            }
-            throw new Error("La IA no devolvió una imagen procesada.");
-          }, 3, 1500);
-
-          if (resultUrl) break;
-        } catch (modelErr: any) {
-          console.warn(`[transform-studio-shot] Modelo ${currentModel} falló:`, modelErr.message || modelErr);
-          lastError = modelErr;
-        }
-      }
-
-      if (!resultUrl) {
-        let cleanMsg = lastError?.message || "No se pudo generar la foto de estudio con IA.";
-        try {
-          const parsed = JSON.parse(cleanMsg);
-          if (parsed?.error?.message) cleanMsg = parsed.error.message;
-        } catch {}
-        return res.status(500).json({ error: cleanMsg });
-      }
-
-      return res.json({ studioImage: resultUrl });
-    } catch (error: any) {
-      console.error("Error in transform-studio-shot endpoint:", error);
-      let cleanMsg = error.message || "Error al procesar la imagen";
-      try {
-        const parsed = JSON.parse(cleanMsg);
-        if (parsed?.error?.message) cleanMsg = parsed.error.message;
-      } catch {}
-      return res.status(500).json({ error: cleanMsg });
-    }
-  });
+  // Foto de estudio con Gemini: prompt, modelos, tiempos y registro viven en api/_lib/studioShot.ts
+  app.post("/api/gemini/transform-studio-shot", createStudioShotHandler(getGeminiClient));
 
   app.post("/api/gemini/process-audio", async (req, res) => {
     try {
