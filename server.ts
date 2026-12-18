@@ -714,16 +714,16 @@ async function startServer() {
       const upcContext = upcCode ? `Código UPC: ${upcCode}.\n` : '';
 
       parts.push({
-        text: `Actúa como catalogador e-commerce ultra-rápido (<3s).
+        text: `Actúa como catalogador e-commerce ultra-rápido (<3s) para Stevens (ropa, calzado, hogar, juguetería y útiles escolares).
 ${upcContext}
 FUENTES:
-1. Audio del operador (MÁXIMA PRIORIDAD para detalles, color, material, talla y uso).
-2. Foto del producto (para validar marca oficial y empaque si está presente).
+1. Audio del operador (MÁXIMA PRIORIDAD para detalles, color, material, talla, capacidad y uso).
+2. Foto del producto (para validar marca oficial, modelo, cantidad de piezas y empaque si está presente).
 
 REGLAS ESTRICTAS DE CATALOGACIÓN Y LONGITUD (Respétalas SIEMPRE):
-1. "title": Título comercial conciso y directo con un MÁXIMO ABSOLUTO DE 60 CARACTERES (<= 60 caracteres).
+1. "title": Título comercial conciso y directo con un MÁXIMO ABSOLUTO DE 60 CARACTERES (<= 60 caracteres). Si es útil escolar (cuaderno, mochila, lonchera, cartuchera, lápices, colores, marcadores, bolígrafos, juego de geometría, carpetas, goma, etc.), incluye tipo de artículo, marca/personaje y dato clave (hojas, piezas, tamaño o rayado).
 2. "description": Descripción profesional para tienda web con los atributos esenciales y un MÁXIMO DE 500 CARACTERES (<= 500 caracteres).
-   - REGLA DE ADJETIVOS: Usa un MÁXIMO DE 2 ADJETIVOS calificativos en toda la descripción. Prioriza datos objetivos y descriptivos (material, color, uso, dimensiones o especificaciones) sin adornos ni florituras excesivas.
+   - REGLA DE ADJETIVOS: Usa un MÁXIMO DE 2 ADJETIVOS calificativos en toda la descripción. Prioriza datos objetivos y descriptivos (material, color, uso, dimensiones o especificaciones; en útiles escolares incluye hojas, tipo de rayado, tamaño, cantidad de piezas/colores, tipo de punta, compartimentos o si es lavable/no tóxico) sin adornos ni florituras excesivas.
 3. "transcription": Transcribe fielmente lo dicho por el operador.
 
 Responde ÚNICAMENTE un JSON válido con este formato:
@@ -844,7 +844,7 @@ Responde ÚNICAMENTE un JSON válido con este formato:
         });
       }
 
-      const promptContext = `Actúa como catalogador e-commerce profesional para Stevens.
+      const promptContext = `Actúa como catalogador e-commerce profesional para Stevens (ropa, calzado, hogar, juguetería y útiles escolares).
 ${upcCode ? `Código UPC: ${upcCode}.\n` : ''}
 CONTEXTO DISPONIBLE:
 - Transcripción de voz del operador: "${transcription || 'No disponible'}"
@@ -856,12 +856,12 @@ ${field === 'title'
   ? `Genera un NUEVO título comercial atractivo, conciso y diferente para este producto.
 REGLAS:
 - MÁXIMO 60 CARACTERES (<= 60 caracteres).
-- Debe incluir tipo de producto, marca/modelo o característica principal.
+- Debe incluir tipo de producto, marca/modelo o característica principal (si es útil escolar: tipo de artículo, marca/licencia, hojas, piezas, tamaño o rayado).
 - Responde ÚNICAMENTE un JSON con: {"title": "..."}`
   : `Genera una NUEVA descripción comercial para tienda web con los atributos esenciales del producto.
 REGLAS:
 - MÁXIMO 500 CARACTERES (<= 500 caracteres).
-- REGLA DE ADJETIVOS: Usa un MÁXIMO DE 2 ADJETIVOS calificativos en toda la descripción. Prioriza datos objetivos y descriptivos (material, color, uso, dimensiones o especificaciones) sin adornos ni florituras excesivas.
+- REGLA DE ADJETIVOS: Usa un MÁXIMO DE 2 ADJETIVOS calificativos en toda la descripción. Prioriza datos objetivos y descriptivos (material, color, uso, dimensiones o especificaciones; en útiles escolares incluye hojas, tipo de rayado, tamaño, cantidad de piezas/colores, tipo de punta, compartimentos o si es lavable/no tóxico) sin adornos ni florituras excesivas.
 - Responde ÚNICAMENTE un JSON con: {"description": "..."}`
 }`;
 
